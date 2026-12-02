@@ -26,7 +26,8 @@ impl Core {
 }
 
 impl InstancesApi {
-    /// Run a change on the runtime and announce it when it succeeds.
+    /// Run a change on the runtime (to completion, even if the task is dropped) and announce
+    /// it when it succeeds.
     fn change<T, F>(&self, f: impl FnOnce(Arc<CoreServices>) -> F) -> CoreTask<T>
     where
         T: Send + 'static,
@@ -34,7 +35,7 @@ impl InstancesApi {
     {
         let services = self.services.clone();
         let work = f(services.clone());
-        self.services.task(async move {
+        self.services.mutation(async move {
             let out = work.await?;
             services.emit(CoreEvent::InstancesChanged);
             Ok(out)
@@ -102,7 +103,9 @@ impl InstancesApi {
         self.change(|s| async move {
             // Held until the deletion ends (or is cancelled): Play is refused meanwhile.
             let _reserved = LaunchState::reserve_for_delete(&s, &id)?;
-            s.instances.delete(&id).await
+            s.instances.delete(&id).await?;
+            s.state::<LaunchState>().forget_logs(&id);
+            Ok(())
         })
     }
 
@@ -122,7 +125,7 @@ impl InstancesApi {
     pub fn save_global_settings(&self, settings: GlobalSettings) -> CoreTask<()> {
         let instances = self.services.instances.clone();
         self.services
-            .task(async move { instances.save_global(&settings).await })
+            .mutation(async move { instances.save_global(&settings).await })
     }
 }
 
@@ -184,5 +187,31 @@ mod tests {
         assert!(v.is_release());
         assert_eq!(v.release_date, "2024-08-08");
         assert!(list.versions.iter().any(|v| !v.is_release()));
+    }
+
+    #[test]
+    fn changes_finish_even_when_their_task_is_dropped() {
+        let t = TestCore::start();
+        let mut rx = t.core.subscribe();
+        drop(t.core.instances().create(NewInstance {
+            name: "Dropped".into(),
+            group: None,
+            game_version: McVersion::new("1.21.1"),
+            loader: Loader::Vanilla,
+            loader_version: None,
+            icon: None,
+        }));
+        let changed = futures::executor::block_on(async {
+            loop {
+                match rx.recv().await {
+                    Some(CoreEvent::InstancesChanged) => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            }
+        });
+        assert!(changed);
+        let list = futures::executor::block_on(t.core.instances().list()).unwrap();
+        assert_eq!(list.len(), 1);
     }
 }

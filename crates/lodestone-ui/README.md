@@ -8,6 +8,7 @@ The Lodestone desktop UI, built with GPUI Kit 0.12. **It never does I/O.** It re
 src/
 ├── lib.rs        run(), run_with(AppModel), init(), open_window()
 ├── app.rs        AppShell: title bar + icon rail + routed content, keyboard shortcuts
+├── app/quit.rs   ⌘Q / window close / app quit: confirm, stop games, then quit
 ├── routes.rs     Route + ROUTES   ← registry 1: sidebar pages
 ├── sidebar.rs    IconRail (renders ROUTES)
 ├── title_bar.rs  custom title bar (search placeholder, downloads popover)
@@ -138,6 +139,14 @@ event that is ready (up to 4096), applies them in **one** model update, then wai
   notification with the error kind.
 * **Logs** — `model.log_store(cx)` is a separate entity, so streaming lines only re-render the
   Logs tab, not the shell.
+* **Missed events** — on `CoreEvent::Lagged` the pump drops its receiver and what is queued in
+  it, and resyncs from `core.launch().subscribe_with_snapshot()` (taken atomically with a new
+  subscription, so no line is lost or shown twice).
+* **Writes** — core changes (create, rename, delete, settings, accounts) run to completion even
+  if you drop their task (closing a dialog); reads and jobs are cancelled on drop.
+* **Quitting** — `app/quit.rs`: ⌘Q, the app menu and closing the window ask before stopping
+  running games; a system `terminate:` stops them in the app-quit hook. Games get
+  `KILL_GRACE` to exit before SIGKILL; while a game is stopping its button is "Force stop".
 
 ## Conventions
 

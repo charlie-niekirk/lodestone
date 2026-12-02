@@ -123,7 +123,9 @@ pub fn level_of(line: &LogLine) -> Level {
                 ("[WARNING]", Level::Warn),
                 ("[INFO]", Level::Info),
             ];
-            let head = &text[..text.len().min(160)];
+            // Only the start of the line carries a tag. Cut on a char boundary: game output
+            // is arbitrary UTF-8 (paths with accents, CJK JVM warnings).
+            let head = &text[..text.floor_char_boundary(160)];
             tagged
                 .iter()
                 .find(|(tag, _)| head.contains(tag))
@@ -136,10 +138,12 @@ pub fn level_of(line: &LogLine) -> Level {
     }
 }
 
-/// Logs for every instance that has produced output this session.
+/// Logs for instances that have produced output this session (bounded: see [`LogStore::prune`]).
 #[derive(Debug, Default)]
 pub struct LogStore {
     buffers: HashMap<InstanceKey, LogBuffer>,
+    /// Keys with a buffer, least recently started first.
+    order: VecDeque<InstanceKey>,
 }
 
 impl LogStore {
@@ -147,12 +151,19 @@ impl LogStore {
         self.buffers.get(key)
     }
 
+    fn buffer_mut(&mut self, key: &InstanceKey) -> &mut LogBuffer {
+        if !self.buffers.contains_key(key) {
+            self.order.push_back(key.clone());
+        }
+        self.buffers.entry(key.clone()).or_default()
+    }
+
     /// Append lines (one notify per batch).
     pub fn append(&mut self, key: &InstanceKey, lines: &[LogLine], cx: &mut Context<Self>) {
         if lines.is_empty() {
             return;
         }
-        let buffer = self.buffers.entry(key.clone()).or_default();
+        let buffer = self.buffer_mut(key);
         for line in lines {
             buffer.push(line);
         }
@@ -161,13 +172,16 @@ impl LogStore {
 
     /// A new session starts: drop the old output.
     pub fn reset(&mut self, key: &InstanceKey, cx: &mut Context<Self>) {
-        self.buffers.entry(key.clone()).or_default().clear();
+        self.buffer_mut(key).clear();
+        // Most recently started last.
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.clone());
         cx.notify();
     }
 
     /// Replace everything with `lines` (resync from the core after missed events).
     pub fn replace(&mut self, key: &InstanceKey, lines: &[LogLine], cx: &mut Context<Self>) {
-        let buffer = self.buffers.entry(key.clone()).or_default();
+        let buffer = self.buffer_mut(key);
         buffer.clear();
         for line in lines {
             buffer.push(line);
@@ -177,6 +191,34 @@ impl LogStore {
 
     pub fn keys(&self) -> impl Iterator<Item = &InstanceKey> {
         self.buffers.keys()
+    }
+
+    /// Drop buffers whose instance is gone (`exists` is false), then the least recently
+    /// started ones beyond `keep` among those not `running`.
+    pub fn prune(
+        &mut self,
+        exists: impl Fn(&InstanceKey) -> bool,
+        running: impl Fn(&InstanceKey) -> bool,
+        keep: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.buffers.len();
+        self.order.retain(|key| exists(key));
+        let mut idle = self.order.iter().filter(|key| !running(key)).count();
+        let mut ix = 0;
+        while idle > keep && ix < self.order.len() {
+            if running(&self.order[ix]) {
+                ix += 1;
+            } else {
+                self.order.remove(ix);
+                idle -= 1;
+            }
+        }
+        let order = &self.order;
+        self.buffers.retain(|key, _| order.contains(key));
+        if self.buffers.len() != before {
+            cx.notify();
+        }
     }
 }
 
@@ -212,6 +254,18 @@ mod tests {
         for (line, want) in cases {
             assert_eq!(level_of(&line), want, "{line:?}");
         }
+    }
+
+    #[test]
+    fn long_multibyte_raw_lines_do_not_panic() {
+        // 'é' is two bytes, so byte 160 falls inside a character.
+        let text = format!("x{}[main/WARN]: tail", "é".repeat(200));
+        assert_eq!(level_of(&raw(Stream::Stdout, &text)), Level::Info);
+        let cjk = format!("[main/ERROR]: {}", "日本語".repeat(100));
+        assert_eq!(level_of(&raw(Stream::Stdout, &cjk)), Level::Error);
+        let mut buffer = LogBuffer::default();
+        buffer.push(&raw(Stream::Stderr, &text));
+        assert_eq!(buffer.len(), 1);
     }
 
     #[test]

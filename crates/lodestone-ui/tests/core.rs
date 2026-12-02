@@ -219,3 +219,129 @@ fn a_failed_play_notifies_with_the_error_kind_and_returns_to_idle(cx: &mut TestA
     });
     assert!(failed);
 }
+
+fn state_of(cx: &mut TestAppContext, h: &common::Harness, key: &InstanceId) -> InstanceState {
+    cx.update(|cx| {
+        h.model
+            .read(cx)
+            .instance(key)
+            .map_or(InstanceState::Idle, |item| item.state.clone())
+    })
+}
+
+fn log_len(cx: &mut TestAppContext, h: &common::Harness, key: &InstanceId) -> usize {
+    cx.update(|cx| {
+        let store = h.model.update(cx, |m, cx| m.log_store(cx));
+        store.read(cx).buffer(key).map_or(0, |b| b.len())
+    })
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn quitting_with_a_running_game_asks_then_stops_it(cx: &mut TestAppContext) {
+    let tc = TestCore::start();
+    let id = tc.seed("Alpha", "1.21.1", None).id;
+    let h = open(cx, &tc);
+    wait_for(cx, &h, "card-alpha");
+    tc.fake_game(&id, "echo started\nexec sleep 60\n");
+    wait_until(cx, &h, "the game to run", |cx, h| {
+        state_of(cx, h, &id) == InstanceState::Running
+    });
+
+    // Cancel keeps everything running.
+    h.press(cx, &common::secondary("q"));
+    wait_for(cx, &h, "quit-dialog");
+    h.click(cx, "quit-cancel");
+    wait_until(cx, &h, "the dialog to close", |cx, h| {
+        !h.exists(cx, "quit-dialog")
+    });
+    assert_eq!(tc.core.launch().running().len(), 1);
+    assert!(!cx.update(|cx| h.shell.read(cx).is_quitting()));
+
+    // Confirm stops the game (SIGTERM ends `sleep` at once), then quits.
+    h.press(cx, &common::secondary("q"));
+    wait_for(cx, &h, "quit-dialog");
+    h.click(cx, "quit-confirm");
+    assert!(cx.update(|cx| h.shell.read(cx).is_quitting()));
+    wait_until(cx, &h, "the game to stop", |_, _| {
+        tc.core.launch().running().is_empty()
+    });
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn force_stop_kills_a_game_that_ignores_stop(cx: &mut TestAppContext) {
+    let tc = TestCore::start();
+    let id = tc.seed("Alpha", "1.21.1", None).id;
+    let h = open(cx, &tc);
+    wait_for(cx, &h, "card-alpha");
+    tc.fake_game(&id, lodestone_core::testing::STUBBORN_GAME);
+    wait_until(cx, &h, "the game to run", |cx, h| {
+        state_of(cx, h, &id) == InstanceState::Running
+    });
+
+    h.click(cx, "play-alpha");
+    assert_eq!(state_of(cx, &h, &id), InstanceState::Stopping);
+    // Still clickable while stopping: "Force stop".
+    let asked = Instant::now();
+    h.click(cx, "play-alpha");
+    wait_until(cx, &h, "the game to be killed", |cx, h| {
+        state_of(cx, h, &id) == InstanceState::Idle
+    });
+    assert!(
+        asked.elapsed() < lodestone_core::KILL_GRACE,
+        "force stop waited for the grace period: {:?}",
+        asked.elapsed()
+    );
+}
+
+#[gpui_kit::test]
+fn missed_events_resync_from_a_snapshot_without_replaying_stale_ones(cx: &mut TestAppContext) {
+    let tc = TestCore::start();
+    let a = tc.seed("Alpha", "1.21.1", None).id;
+    let b = tc.seed("Beta", "1.21.1", None).id;
+    let h = open(cx, &tc);
+    wait_for(cx, &h, "card-alpha");
+
+    // More events than the bus holds arrive before the UI looks: it lags. Among the events
+    // still queued after the gap is B's GameStarted, which must not wipe B's resynced log.
+    let flood = lodestone_core::EVENT_CAPACITY + 500;
+    for n in 0..flood {
+        tc.log(
+            &a,
+            LogLine::Raw {
+                stream: Stream::Stdout,
+                text: format!("a{n}"),
+            },
+        );
+    }
+    tc.emit(CoreEvent::GameStarted {
+        instance: b.clone(),
+    });
+    for n in 0..10 {
+        tc.log(
+            &b,
+            LogLine::Raw {
+                stream: Stream::Stdout,
+                text: format!("b{n}"),
+            },
+        );
+    }
+    wait_until(cx, &h, "the resync", |cx, h| log_len(cx, h, &a) == flood);
+    assert_eq!(
+        log_len(cx, &h, &b),
+        10,
+        "B's lines were wiped or duplicated"
+    );
+
+    // Later events flow normally (and once).
+    tc.log(
+        &b,
+        LogLine::Raw {
+            stream: Stream::Stdout,
+            text: "after".into(),
+        },
+    );
+    wait_until(cx, &h, "the next line", |cx, h| log_len(cx, h, &b) == 11);
+    assert_eq!(log_len(cx, &h, &a), flood);
+}

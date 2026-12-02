@@ -28,6 +28,7 @@ pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     theme::install(cx);
     app::bind_keys(cx);
+    app::quit::init(cx);
 }
 
 /// Window options for the main window: custom title bar, sensible minimum size.
@@ -71,6 +72,7 @@ pub fn run_with(model: AppModel) {
         .with_assets(assets::AppAssets)
         .run(move |cx| {
             init(cx);
+            app::quit::set_menus(cx);
             let options = window_options(cx);
             match open_window(model, options, cx) {
                 Ok(_) => cx.activate(true),

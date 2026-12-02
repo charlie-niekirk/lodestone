@@ -81,4 +81,7 @@ Ids added by PR-108: `new-instance`, `new-instance-dialog`, `version-list`, `ver
 `show-snapshots`, `create-instance`, `cancel-new-instance`, `new-instance-error`,
 `downloads` (title bar), `downloads-panel`, `job-<n>`, `cancel-job-<n>`, `status-<key>`,
 `log-list`, `log-row-<seq>`, `logs-empty`, `log-count`, `log-follow`, `log-copy`,
-`log-level-{debug,info,warn,error}`.
+`log-level-{debug,info,warn,error}`, `quit-dialog`, `quit-confirm`, `quit-cancel`.
+
+`tc.fake_game(&id, script)` (Unix) runs a shell script as the instance's game, watched like a
+real one; `lodestone_core::testing::STUBBORN_GAME` ignores SIGTERM.

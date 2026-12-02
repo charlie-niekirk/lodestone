@@ -14,6 +14,10 @@ use std::path::Path;
 /// one alpha).
 pub const MANIFEST_FIXTURE: &str = include_str!("../tests/fixtures/version_manifest_v2.json");
 
+/// A fake game script (see [`TestCore::fake_game`]) that ignores SIGTERM and keeps its output
+/// open: only SIGKILL ends it.
+pub const STUBBORN_GAME: &str = "trap '' TERM\necho started\nwhile true; do sleep 0.2; done\n";
+
 /// A started, offline core in a temp dir. Dropping it shuts the core down and removes the dir.
 pub struct TestCore {
     // Declared first: the core shuts down before its directory is removed.
@@ -56,12 +60,37 @@ impl TestCore {
 
     /// Emit a log line for `instance` and keep it in the core's log history.
     pub fn log(&self, instance: &InstanceId, line: LogLine) {
-        let state = self.core.services().state::<crate::launch::LaunchState>();
-        state.push_log(instance, line.clone());
-        self.emit(CoreEvent::Log {
-            instance: instance.clone(),
-            line,
-        });
+        let services = self.core.services();
+        services
+            .state::<crate::launch::LaunchState>()
+            .record_log(services, instance, line);
+    }
+
+    /// Run a shell script (`body`, after `#!/bin/sh`) as if it were `id`'s game: it is
+    /// registered as running and watched like a real one (logs, Stop, exit). Unix only.
+    #[cfg(unix)]
+    pub fn fake_game(&self, id: &InstanceId, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.dir.path().join("fake");
+        std::fs::create_dir_all(&dir).expect("fake game dir");
+        let program = dir.join(format!("{id}.sh"));
+        std::fs::write(&program, format!("#!/bin/sh\n{body}")).expect("write fake game");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake game");
+        let plan = lodestone_launch::LaunchPlan::new(
+            program,
+            vec![],
+            dir,
+            std::collections::BTreeMap::new(),
+            None,
+            vec![],
+        );
+        let services = self.core.services().clone();
+        let game = futures::executor::block_on(self.core.run(async move {
+            lodestone_launch::spawn(&plan, &lodestone_launch::Hooks::default()).await
+        }))
+        .expect("spawn fake game");
+        crate::launch::start_watching(&services, id, game);
     }
 }
 

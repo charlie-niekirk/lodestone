@@ -4,7 +4,12 @@
 //! Once the process exists it is registered as running, [`CoreEvent::GameStarted`] is emitted
 //! and the job finishes. A watcher task then owns the [`GameProcess`]: it streams
 //! [`CoreEvent::Log`] lines (also kept in a ring buffer, [`LaunchApi::logs`]), forwards Stop
-//! requests, and emits [`CoreEvent::GameExited`]. Dropping the core stops running games.
+//! requests (SIGTERM, then SIGKILL after [`KILL_GRACE`] even if the game keeps its output
+//! open), and emits [`CoreEvent::GameExited`].
+//!
+//! Games do not outlive the launcher: dropping the core SIGKILLs any game still running, so
+//! a front end that quits should first call [`LaunchApi::stop_all_and_wait`], which gives
+//! every game the [`KILL_GRACE`] period to save and exit.
 
 use crate::Core;
 use crate::accounts::{identity_for_play, placeholder_identity};
@@ -14,17 +19,25 @@ use crate::task::CoreTask;
 use futures::StreamExt;
 use lodestone_instance::{Instance, effective_settings};
 use lodestone_launch::{
-    GameExit, GameProcess, Hooks, Installed, LogLine, Stream, build_launch, install, plan_install,
-    spawn,
+    GameExit, GameProcess, Hooks, Installed, KILL_GRACE, LogLine, Stream, build_launch, install,
+    plan_install, spawn,
 };
 use lodestone_types::{Error, InstanceId, JobId, JobKind, Loader, Platform, ProgressSink, Result};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
 /// Lines of output kept per instance (the current or last session).
 pub const LOG_HISTORY: usize = 50_000;
+
+/// Finished sessions whose output is kept (besides running games'); the least recently
+/// started or read are dropped first.
+pub const KEPT_SESSION_LOGS: usize = 8;
+
+/// After SIGKILL, how long the watcher keeps reading output before it stops waiting for the
+/// pipes to close (a process outside the game's group may hold them).
+const FORCED_DRAIN: Duration = Duration::from_secs(2);
 
 /// A game that is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +59,15 @@ pub enum Activity {
     Running(RunningGame),
     /// Being deleted.
     Busy,
+}
+
+/// What [`LaunchApi::subscribe_with_snapshot`] copied.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchSnapshot {
+    /// Instances that are not idle.
+    pub activity: HashMap<InstanceId, Activity>,
+    /// Every kept session log.
+    pub logs: HashMap<InstanceId, Vec<LogLine>>,
 }
 
 /// Options for [`LaunchApi::play_with`].
@@ -71,6 +93,8 @@ enum Slot {
     Running {
         game: RunningGame,
         stop: mpsc::UnboundedSender<()>,
+        /// A stop was already requested (a further request force-kills).
+        stopping: bool,
     },
     Deleting,
 }
@@ -79,6 +103,38 @@ enum Slot {
 struct Inner {
     active: HashMap<InstanceId, Slot>,
     logs: HashMap<InstanceId, VecDeque<LogLine>>,
+    /// Instances with logs, least recently started/read first.
+    log_order: VecDeque<InstanceId>,
+}
+
+impl Inner {
+    fn touch_logs(&mut self, id: &InstanceId) {
+        self.log_order.retain(|other| other != id);
+        self.log_order.push_back(id.clone());
+    }
+
+    /// Keep running games' logs and at most [`KEPT_SESSION_LOGS`] others.
+    fn prune_logs(&mut self) {
+        let is_running = |inner: &Inner, id: &InstanceId| {
+            matches!(inner.active.get(id), Some(Slot::Running { .. }))
+        };
+        let mut idle = self
+            .log_order
+            .iter()
+            .filter(|id| !is_running(self, id))
+            .count();
+        let mut ix = 0;
+        while idle > KEPT_SESSION_LOGS && ix < self.log_order.len() {
+            if is_running(self, &self.log_order[ix]) {
+                ix += 1;
+                continue;
+            }
+            if let Some(id) = self.log_order.remove(ix) {
+                self.logs.remove(&id);
+            }
+            idle -= 1;
+        }
+    }
 }
 
 /// Launch state, kept in the core's per-feature state slot.
@@ -93,12 +149,7 @@ impl LaunchState {
     }
 
     fn activity(&self, id: &InstanceId) -> Activity {
-        match self.lock().active.get(id) {
-            None => Activity::Idle,
-            Some(Slot::Launching { job: Some(job) }) => Activity::Launching { job: *job },
-            Some(Slot::Launching { job: None }) | Some(Slot::Deleting) => Activity::Busy,
-            Some(Slot::Running { game, .. }) => Activity::Running(game.clone()),
-        }
+        activity_of(&self.lock(), id)
     }
 
     /// Mark `id` as being deleted until the guard drops; refused while it is busy.
@@ -120,13 +171,52 @@ impl LaunchState {
         })
     }
 
-    pub(crate) fn push_log(&self, id: &InstanceId, line: LogLine) {
+    /// Keep a line of the game's output and announce it, atomically with respect to
+    /// [`LaunchApi::subscribe_with_snapshot`]: a line is either in a snapshot or delivered to
+    /// the receiver taken with it, never both or neither.
+    pub(crate) fn record_log(&self, services: &CoreServices, id: &InstanceId, line: LogLine) {
         let mut inner = self.lock();
-        let buffer = inner.logs.entry(id.clone()).or_default();
+        Self::push_locked(&mut inner, id, line.clone());
+        services.emit(CoreEvent::Log {
+            instance: id.clone(),
+            line,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_log(&self, id: &InstanceId, line: LogLine) {
+        Self::push_locked(&mut self.lock(), id, line);
+    }
+
+    fn push_locked(inner: &mut Inner, id: &InstanceId, line: LogLine) {
+        if !inner.logs.contains_key(id) {
+            inner.logs.insert(id.clone(), VecDeque::new());
+            inner.touch_logs(id);
+            inner.prune_logs();
+        }
+        let Some(buffer) = inner.logs.get_mut(id) else {
+            return;
+        };
         if buffer.len() >= LOG_HISTORY {
             buffer.pop_front();
         }
         buffer.push_back(line);
+    }
+
+    /// Drop the instance's kept output (it was deleted).
+    pub(crate) fn forget_logs(&self, id: &InstanceId) {
+        let mut inner = self.lock();
+        inner.logs.remove(id);
+        inner.log_order.retain(|other| other != id);
+    }
+}
+
+fn activity_of(inner: &Inner, id: &InstanceId) -> Activity {
+    match inner.active.get(id) {
+        None => Activity::Idle,
+        Some(Slot::Launching { job: Some(job) }) => Activity::Launching { job: *job },
+        Some(Slot::Launching { job: None }) | Some(Slot::Deleting) => Activity::Busy,
+        Some(Slot::Running { game, .. }) => Activity::Running(game.clone()),
     }
 }
 
@@ -210,13 +300,15 @@ impl LaunchApi {
         Ok(job)
     }
 
-    /// Stop the instance: kill a running game (SIGTERM to its process group, SIGKILL after a
-    /// grace period; a second call kills at once), or cancel a launch in progress.
+    /// Stop the instance: kill a running game (SIGTERM to its process group, SIGKILL after
+    /// [`KILL_GRACE`]; a second call kills at once — "Force stop"), or cancel a launch in
+    /// progress.
     pub fn kill(&self, id: &InstanceId) -> Result<()> {
         let state = self.state();
-        let inner = state.lock();
-        match inner.active.get(id) {
-            Some(Slot::Running { stop, .. }) => {
+        let mut inner = state.lock();
+        match inner.active.get_mut(id) {
+            Some(Slot::Running { stop, stopping, .. }) => {
+                *stopping = true;
                 let _ = stop.send(());
                 Ok(())
             }
@@ -232,6 +324,78 @@ impl LaunchApi {
         self.state().activity(id)
     }
 
+    /// Subscribe to the core's events and, atomically with that, copy what the launch side
+    /// knows: every instance that is not idle and every kept session log. Every log line,
+    /// `GameStarted` and `GameExited` is either reflected in the snapshot or delivered to the
+    /// receiver, exactly once — use it to recover after [`CoreEvent::Lagged`].
+    pub fn subscribe_with_snapshot(&self) -> (crate::EventReceiver, LaunchSnapshot) {
+        let state = self.state();
+        let inner = state.lock();
+        let events = self.services.events.subscribe();
+        let activity = inner
+            .active
+            .keys()
+            .map(|id| (id.clone(), activity_of(&inner, id)))
+            .collect();
+        let logs = inner
+            .logs
+            .iter()
+            .map(|(id, lines)| (id.clone(), lines.iter().cloned().collect()))
+            .collect();
+        (events, LaunchSnapshot { activity, logs })
+    }
+
+    /// Stop every running game and cancel every launch in progress. Returns how many there
+    /// were. Games already asked to stop are left to finish stopping (not force-killed).
+    pub fn stop_all(&self) -> usize {
+        let state = self.state();
+        let mut inner = state.lock();
+        let mut stopped = 0;
+        for slot in inner.active.values_mut() {
+            match slot {
+                Slot::Running { stop, stopping, .. } => {
+                    if !*stopping {
+                        *stopping = true;
+                        let _ = stop.send(());
+                    }
+                    stopped += 1;
+                }
+                Slot::Launching { job: Some(job) } => {
+                    self.services.jobs.cancel(*job);
+                    stopped += 1;
+                }
+                _ => {}
+            }
+        }
+        stopped
+    }
+
+    /// [`stop_all`](Self::stop_all), then wait until no game is running or launching: each
+    /// game gets [`KILL_GRACE`] to exit before it is killed. For quitting. Gives up (with an
+    /// error) if something is still running well after that.
+    pub fn stop_all_and_wait(&self) -> CoreTask<()> {
+        let api = self.clone();
+        self.services.mutation(async move {
+            api.stop_all();
+            let give_up = Instant::now() + KILL_GRACE + FORCED_DRAIN + Duration::from_secs(5);
+            loop {
+                let busy = api.state().lock().active.values().any(|slot| {
+                    matches!(
+                        slot,
+                        Slot::Running { .. } | Slot::Launching { job: Some(_) }
+                    )
+                });
+                if !busy {
+                    return Ok(());
+                }
+                if Instant::now() >= give_up {
+                    return Err(Error::Process("some games did not stop".into()));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    }
+
     /// Games running now.
     pub fn running(&self) -> Vec<RunningGame> {
         self.state()
@@ -245,14 +409,20 @@ impl LaunchApi {
             .collect()
     }
 
-    /// The output kept for the instance's current or last session (up to [`LOG_HISTORY`]).
+    /// The output kept for the instance's current or last session (up to [`LOG_HISTORY`]
+    /// lines; the last [`KEPT_SESSION_LOGS`] finished sessions are kept).
     pub fn logs(&self, id: &InstanceId) -> Vec<LogLine> {
-        self.state()
-            .lock()
+        let state = self.state();
+        let mut inner = state.lock();
+        let lines = inner
             .logs
             .get(id)
             .map(|b| b.iter().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if inner.logs.contains_key(id) {
+            inner.touch_logs(id);
+        }
+        lines
     }
 
     /// Resolve everything and build the command line without installing game files, touching
@@ -366,6 +536,7 @@ pub(crate) fn start_watching(services: &Arc<CoreServices>, id: &InstanceId, game
     {
         let mut inner = state.lock();
         inner.logs.insert(id.clone(), VecDeque::new());
+        inner.touch_logs(id);
         inner.active.insert(
             id.clone(),
             Slot::Running {
@@ -375,8 +546,10 @@ pub(crate) fn start_watching(services: &Arc<CoreServices>, id: &InstanceId, game
                     started: SystemTime::now(),
                 },
                 stop,
+                stopping: false,
             },
         );
+        inner.prune_logs();
         // Emitted under the lock: GameStarted precedes this game's log lines on the bus.
         services.emit(CoreEvent::GameStarted {
             instance: id.clone(),
@@ -405,26 +578,60 @@ async fn watch(
     }
     let mut logs = game.logs();
     let mut stop_open = true;
+    // When a stop was requested (SIGTERM) and when the game was force-killed (SIGKILL).
+    // The output stream only ends when the game closes its pipes, so a game that ignores
+    // SIGTERM must be escalated here, not only in `wait`.
+    let mut terminated: Option<tokio::time::Instant> = None;
+    let mut forced: Option<tokio::time::Instant> = None;
     loop {
+        let deadline = match (terminated, forced) {
+            (_, Some(at)) => Some(at + FORCED_DRAIN),
+            (Some(at), None) => Some(at + KILL_GRACE),
+            (None, None) => None,
+        };
+        let timer = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             line = logs.next() => match line {
-                Some(line) => {
-                    state.push_log(&id, line.clone());
-                    services.emit(CoreEvent::Log { instance: id.clone(), line });
-                }
+                Some(line) => state.record_log(&services, &id, line),
                 None => break,
             },
             request = stop.recv(), if stop_open => match request {
                 Some(()) => {
+                    // The first request sends SIGTERM, any later one SIGKILL ("Force stop").
                     if let Err(err) = game.kill() {
                         tracing::warn!(instance = %id, %err, "could not stop the game");
+                    }
+                    let now = tokio::time::Instant::now();
+                    if terminated.is_none() {
+                        terminated = Some(now);
+                    } else if forced.is_none() {
+                        forced = Some(now);
                     }
                 }
                 None => stop_open = false,
             },
+            () = timer => {
+                if forced.is_some() {
+                    tracing::warn!(instance = %id, "the game's output is still open after it was killed; not waiting for it");
+                    break;
+                }
+                tracing::warn!(instance = %id, "the game did not stop after SIGTERM; killing it");
+                // Second `kill` = SIGKILL to the whole group.
+                if let Err(err) = game.kill() {
+                    tracing::warn!(instance = %id, %err, "could not kill the game");
+                }
+                forced = Some(tokio::time::Instant::now());
+            }
         }
     }
-    // Output has ended. `wait` escalates a pending stop to SIGKILL by itself.
+    drop(logs);
+    // Output has ended (or was abandoned after SIGKILL). `wait` reaps the game, drains what
+    // is left of its output and escalates a pending stop to SIGKILL by itself.
     let exit = match game.wait().await {
         Ok(exit) => exit,
         Err(err) => {
@@ -433,11 +640,7 @@ async fn watch(
                 stream: Stream::Stderr,
                 text: format!("[Lodestone] {err}"),
             };
-            state.push_log(&id, line.clone());
-            services.emit(CoreEvent::Log {
-                instance: id.clone(),
-                line,
-            });
+            state.record_log(&services, &id, line);
             GameExit {
                 code: None,
                 signal: None,
@@ -462,26 +665,10 @@ mod tests {
     use super::*;
     use crate::events::EventReceiver;
     use crate::testing::TestCore;
-    use lodestone_launch::LaunchPlan;
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
-    /// Start a shell script as if it were the game, and register it for `id`.
     fn fake_game(t: &TestCore, id: &InstanceId, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = t.dir.path().join("fake");
-        std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join(format!("{id}.sh"));
-        std::fs::write(&program, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let plan = LaunchPlan::new(program, vec![], dir, BTreeMap::new(), None, vec![]);
-        let services = t.core.services().clone();
-        let game = futures::executor::block_on(
-            t.core
-                .run(async move { spawn(&plan, &Hooks::default()).await }),
-        )
-        .unwrap();
-        start_watching(&services, id, game);
+        t.fake_game(id, body);
     }
 
     /// Events until `stop` matches (or panic after 20 s).
@@ -584,6 +771,123 @@ mod tests {
         assert!(t.core.launch().running().is_empty());
         // Idle again: the instance can be deleted now.
         futures::executor::block_on(t.core.instances().delete(&id)).unwrap();
+    }
+
+    use crate::testing::STUBBORN_GAME as STUBBORN;
+
+    #[test]
+    fn a_game_that_ignores_sigterm_is_killed_after_the_grace_period() {
+        let t = TestCore::start();
+        let id = t.seed("Stubborn", "1.21.1", None).id;
+        let mut rx = t.core.subscribe();
+        fake_game(&t, &id, STUBBORN);
+        until(&mut rx, |e| matches!(e, CoreEvent::Log { .. }));
+
+        let asked = std::time::Instant::now();
+        t.core.launch().kill(&id).unwrap();
+        // Quitting meanwhile must not cut the grace period short (it is not a second Stop).
+        assert_eq!(t.core.launch().stop_all(), 1);
+        let events = until(&mut rx, |e| matches!(e, CoreEvent::GameExited { .. }));
+        let Some(CoreEvent::GameExited { exit, .. }) = events.last() else {
+            unreachable!()
+        };
+        assert!(exit.killed && !exit.abnormal, "{exit:?}");
+        let took = asked.elapsed();
+        assert!(
+            took >= KILL_GRACE,
+            "killed before the grace period: {took:?}"
+        );
+        assert!(took < KILL_GRACE + Duration::from_secs(5), "{took:?}");
+        assert_eq!(t.core.launch().activity(&id), Activity::Idle);
+    }
+
+    #[test]
+    fn a_second_stop_force_kills_at_once() {
+        let t = TestCore::start();
+        let id = t.seed("Forced", "1.21.1", None).id;
+        let mut rx = t.core.subscribe();
+        fake_game(&t, &id, STUBBORN);
+        until(&mut rx, |e| matches!(e, CoreEvent::Log { .. }));
+
+        let asked = std::time::Instant::now();
+        t.core.launch().kill(&id).unwrap();
+        t.core.launch().kill(&id).unwrap();
+        until(&mut rx, |e| matches!(e, CoreEvent::GameExited { .. }));
+        assert!(asked.elapsed() < KILL_GRACE, "{:?}", asked.elapsed());
+    }
+
+    #[test]
+    fn stop_all_and_wait_stops_every_game() {
+        let t = TestCore::start();
+        let a = t.seed("A", "1.21.1", None).id;
+        let b = t.seed("B", "1.21.1", None).id;
+        let mut rx = t.core.subscribe();
+        fake_game(&t, &a, "echo a\nexec sleep 60\n");
+        fake_game(&t, &b, STUBBORN);
+        until(&mut rx, |e| matches!(e, CoreEvent::Log { .. }));
+        assert_eq!(t.core.launch().running().len(), 2);
+
+        futures::executor::block_on(t.core.launch().stop_all_and_wait()).unwrap();
+        assert!(t.core.launch().running().is_empty());
+        assert_eq!(t.core.launch().stop_all(), 0);
+    }
+
+    #[test]
+    fn a_snapshot_and_its_receiver_see_every_line_exactly_once() {
+        let t = TestCore::start();
+        let id = t.seed("Chatty", "1.21.1", None).id;
+        let mut first = t.core.subscribe();
+        fake_game(
+            &t,
+            &id,
+            "i=0\nwhile [ $i -lt 3000 ]; do i=$((i+1)); echo $i; done\n",
+        );
+        // Take the snapshot while the game is still writing.
+        until(&mut first, |e| matches!(e, CoreEvent::Log { .. }));
+        let (mut rx, snapshot) = t.core.launch().subscribe_with_snapshot();
+        drop(first);
+        let mut lines: Vec<String> = snapshot
+            .logs
+            .get(&id)
+            .map(|l| l.iter().map(|l| l.text().to_owned()).collect())
+            .unwrap_or_default();
+        let events = until(&mut rx, |e| matches!(e, CoreEvent::GameExited { .. }));
+        lines.extend(texts(&events));
+        let want: Vec<String> = (1..=3000).map(|n| n.to_string()).collect();
+        assert_eq!(lines.len(), want.len(), "duplicated or missed lines");
+        assert_eq!(lines, want);
+    }
+
+    #[test]
+    fn kept_logs_are_bounded_and_dropped_with_their_instance() {
+        let t = TestCore::start();
+        let state = t.core.services().state::<LaunchState>();
+        let line = |text: &str| LogLine::Raw {
+            stream: Stream::Stdout,
+            text: text.into(),
+        };
+        let ids: Vec<InstanceId> = (0..KEPT_SESSION_LOGS + 3)
+            .map(|n| InstanceId::new(format!("old-{n}")))
+            .collect();
+        for id in &ids {
+            state.push_log(id, line("hello"));
+        }
+        // The three oldest went; reading a session's logs keeps it longer.
+        assert!(t.core.launch().logs(&ids[2]).is_empty());
+        assert_eq!(t.core.launch().logs(&ids[3]).len(), 1);
+        state.push_log(&InstanceId::new("newest"), line("hi"));
+        let kept = ids
+            .iter()
+            .filter(|id| !t.core.launch().logs(id).is_empty())
+            .count();
+        assert_eq!(kept, KEPT_SESSION_LOGS - 1);
+        assert_eq!(t.core.launch().logs(&ids[3]).len(), 1, "recently read");
+        assert!(t.core.launch().logs(&ids[4]).is_empty(), "oldest dropped");
+
+        let seeded = t.seed("Gone", "1.21.1", None).id;
+        state.push_log(&seeded, line("bye"));
+        futures::executor::block_on(t.core.instances().delete(&seeded)).unwrap();
+        assert!(t.core.launch().logs(&seeded).is_empty());
     }
 
     #[test]

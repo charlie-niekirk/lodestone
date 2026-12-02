@@ -108,6 +108,16 @@ impl CoreServices {
         CoreTask::spawned(self.runtime.spawn(f))
     }
 
+    /// Run a change (a write) on the core runtime. It always runs to completion: dropping the
+    /// returned task only drops the result, so a closed dialog can't leave half-written files.
+    pub(crate) fn mutation<T, F>(&self, f: F) -> CoreTask<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        CoreTask::uncancellable(self.runtime.spawn(f))
+    }
+
     /// Run `work` as a job (progress in the downloads popover, cancellable by id).
     pub(crate) fn job<T, F, Fut>(
         &self,

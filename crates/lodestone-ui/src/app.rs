@@ -1,5 +1,7 @@
 //! Root view: title bar + icon rail + the routed content.
 
+pub mod quit;
+
 use crate::model::{AppModel, Notice, ThemePreference};
 use crate::routes::{self, Route};
 use crate::sidebar::IconRail;
@@ -100,6 +102,7 @@ pub struct AppShell {
     instance: Option<Entity<InstanceView>>,
     focus: FocusHandle,
     applied_theme: Option<ThemePreference>,
+    quit: quit::QuitState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -107,7 +110,7 @@ impl AppShell {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_in(&model, window, |this, _, window, cx| {
                 this.sync_theme(window, cx);
                 cx.notify();
@@ -142,6 +145,7 @@ impl AppShell {
                 window.push_notification(note, cx);
             }),
         ];
+        subscriptions.extend(quit::register(window, cx));
         // Start mirroring the core (no-op on mock data).
         model.update(cx, |model, cx| model.connect(cx));
         let downloads = {
@@ -155,6 +159,7 @@ impl AppShell {
             instance: None,
             focus,
             applied_theme: None,
+            quit: quit::QuitState::default(),
             _subscriptions: subscriptions,
         };
         shell.sync_theme(window, cx);
@@ -237,6 +242,9 @@ impl Render for AppShell {
                 if !this.model.update(cx, |m, cx| m.back(cx)) {
                     cx.propagate();
                 }
+            }))
+            .on_action(cx.listener(|this, _: &quit::Quit, window, cx| {
+                this.request_quit(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.model.update(cx, |m, cx| m.go(Route::Settings, cx));

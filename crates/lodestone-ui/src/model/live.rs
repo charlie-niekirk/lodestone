@@ -5,8 +5,11 @@
 use super::{AppModel, InstanceKey, InstanceState, LibraryItem, LogStore, Notice, UnixSeconds};
 use gpui_kit::{AppContext as _, Context, Entity};
 use lodestone_core::types::{Error, JobId, JobKind, ProgressKind};
-use lodestone_core::{Activity, Core, CoreEvent, Instance, JobSnapshot, RECENT_JOBS};
-use std::collections::HashMap;
+use lodestone_core::{
+    Activity, Core, CoreEvent, Instance, JobSnapshot, KEPT_SESSION_LOGS, LaunchSnapshot,
+    RECENT_JOBS,
+};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// Events are applied in batches at most once per frame (~60 Hz).
@@ -66,10 +69,28 @@ impl AppModel {
                         None => break,
                     }
                 }
-                if this
-                    .update(cx, |model, cx| model.apply_events(batch, cx))
-                    .is_err()
+                // Missed events: what is still queued after the gap is older than anything a
+                // fresh look at the core shows, so drop it with the old receiver and start
+                // again from a snapshot taken atomically with a new subscription.
+                let snapshot = match batch
+                    .iter()
+                    .position(|e| matches!(e, CoreEvent::Lagged { .. }))
                 {
+                    Some(gap) => {
+                        batch.truncate(gap);
+                        let (fresh, snapshot) = core.launch().subscribe_with_snapshot();
+                        events = fresh;
+                        Some(snapshot)
+                    }
+                    None => None,
+                };
+                let applied = this.update(cx, |model, cx| {
+                    model.apply_events(batch, cx);
+                    if let Some(snapshot) = snapshot {
+                        model.resync(snapshot, cx);
+                    }
+                });
+                if applied.is_err() {
                     break;
                 }
                 // Coalesce whatever arrives in the next frame into one update.
@@ -99,6 +120,7 @@ impl AppModel {
                     model.now = unix_now();
                     let items = instances.iter().map(library_item).collect();
                     model.set_library(items, cx);
+                    model.prune_logs(cx);
                 }
                 Err(error) => model.notify_error("Couldn't load your instances", &error, cx),
             });
@@ -184,12 +206,26 @@ impl AppModel {
         }
     }
 
-    /// Play when idle, Stop when running or launching.
+    /// Kill a game that is taking too long to stop (SIGKILL; the core does this by itself after
+    /// [`lodestone_core::KILL_GRACE`]).
+    pub fn force_stop(&mut self, key: &InstanceKey, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
+        // A second stop request is a force-kill.
+        if let Err(error) = core.launch().kill(key) {
+            let title = format!("Couldn't stop {}", self.name_of(key));
+            self.notify_error(title, &error, cx);
+        }
+    }
+
+    /// Play when idle, Stop when running or launching, Force stop while stopping.
     pub fn play_or_stop(&mut self, key: &InstanceKey, cx: &mut Context<Self>) {
         let state = self.instance(key).map(|item| item.state.clone());
         match state {
             Some(InstanceState::Idle) => self.play(key, cx),
             Some(InstanceState::Running | InstanceState::Launching { .. }) => self.stop(key, cx),
+            Some(InstanceState::Stopping) => self.force_stop(key, cx),
             _ => {}
         }
     }
@@ -198,6 +234,25 @@ impl AppModel {
         if let Some(core) = &self.core {
             core.cancel(job);
         }
+    }
+
+    /// Games running or launching (0 on mock data): what quitting has to stop first.
+    pub fn active_games(&self) -> usize {
+        let Some(core) = &self.core else {
+            return 0;
+        };
+        let running = core.launch().running().len();
+        let launching = self
+            .library
+            .iter()
+            .filter(|item| {
+                matches!(
+                    core.launch().activity(&item.key),
+                    Activity::Launching { .. }
+                )
+            })
+            .count();
+        running + launching
     }
 
     /// Jobs for the downloads popover, newest first.
@@ -213,7 +268,6 @@ impl AppModel {
     /// Apply a batch of core events (one notify per batch for each entity touched).
     pub fn apply_events(&mut self, events: Vec<CoreEvent>, cx: &mut Context<Self>) {
         let mut refresh = false;
-        let mut resynced = false;
         let mut lines: HashMap<InstanceKey, Vec<lodestone_core::LogLine>> = HashMap::new();
         for event in events {
             match event {
@@ -227,9 +281,8 @@ impl AppModel {
                     let store = self.log_store(cx);
                     store.update(cx, |store, cx| store.reset(&instance, cx));
                     self.set_live(&instance, InstanceState::Running, cx);
+                    self.prune_logs(cx);
                 }
-                // After a resync the snapshot already holds this batch's lines.
-                CoreEvent::Log { .. } if resynced => {}
                 CoreEvent::Log { instance, line } => lines.entry(instance).or_default().push(line),
                 CoreEvent::GameExited { instance, exit } => {
                     if let Some(batch) = lines.remove(&instance) {
@@ -253,12 +306,8 @@ impl AppModel {
                         });
                     }
                 }
-                CoreEvent::Lagged { .. } => {
-                    lines.clear();
-                    self.resync(cx);
-                    resynced = true;
-                    refresh = true;
-                }
+                // Handled by the pump (`connect`), which never passes it on.
+                CoreEvent::Lagged { .. } => {}
                 _ => {}
             }
         }
@@ -358,8 +407,9 @@ impl AppModel {
         }
     }
 
-    /// Events were missed: rebuild jobs, live states and logs from the core's snapshots.
-    fn resync(&mut self, cx: &mut Context<Self>) {
+    /// Events were missed: rebuild jobs, live states and logs from the core's snapshots
+    /// (`snapshot` was taken together with the pump's new subscription).
+    pub fn resync(&mut self, snapshot: LaunchSnapshot, cx: &mut Context<Self>) {
         let Some(core) = self.core.clone() else {
             return;
         };
@@ -367,16 +417,21 @@ impl AppModel {
         self.launches.clear();
         let keys: Vec<InstanceKey> = self.library.iter().map(|i| i.key.clone()).collect();
         for key in &keys {
-            let state = match core.launch().activity(key) {
-                Activity::Running(_) => InstanceState::Running,
-                Activity::Launching { job } => {
-                    self.launches.insert(key.clone(), job);
-                    let snapshot = self.jobs.get(&job);
+            let state = match snapshot.activity.get(key) {
+                Some(Activity::Running(_))
+                    if self.live.get(key) == Some(&InstanceState::Stopping) =>
+                {
+                    InstanceState::Stopping
+                }
+                Some(Activity::Running(_)) => InstanceState::Running,
+                Some(Activity::Launching { job }) => {
+                    self.launches.insert(key.clone(), *job);
+                    let job = self.jobs.get(job);
                     InstanceState::Launching {
-                        stage: snapshot
+                        stage: job
                             .and_then(|j| j.stage.clone())
                             .unwrap_or_else(|| "Preparing".into()),
-                        progress: snapshot.and_then(JobSnapshot::fraction),
+                        progress: job.and_then(JobSnapshot::fraction),
                     }
                 }
                 _ => InstanceState::Idle,
@@ -384,14 +439,38 @@ impl AppModel {
             self.set_live(key, state, cx);
         }
         let store = self.log_store(cx);
-        let mut with_logs: Vec<InstanceKey> = store.read(cx).keys().cloned().collect();
-        with_logs.extend(core.launch().running().into_iter().map(|g| g.instance));
-        with_logs.sort();
-        with_logs.dedup();
-        for key in with_logs {
-            let lines = core.launch().logs(&key);
-            store.update(cx, |store, cx| store.replace(&key, &lines, cx));
-        }
+        store.update(cx, |store, cx| {
+            for (key, lines) in &snapshot.logs {
+                store.replace(key, lines, cx);
+            }
+        });
+        self.prune_logs(cx);
+        self.refresh_library(cx);
         cx.notify();
+    }
+
+    /// Drop log buffers of deleted instances, and keep at most [`KEPT_SESSION_LOGS`] of
+    /// instances that aren't running.
+    fn prune_logs(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.logs.clone() else {
+            return;
+        };
+        let known: HashSet<InstanceKey> = self.library.iter().map(|i| i.key.clone()).collect();
+        let running: HashSet<InstanceKey> = self
+            .live
+            .iter()
+            .filter(|(_, state)| matches!(state, InstanceState::Running | InstanceState::Stopping))
+            .map(|(key, _)| key.clone())
+            .collect();
+        // Before the first library load nothing is known yet: don't drop everything.
+        let loaded = !self.library.is_empty();
+        store.update(cx, |store, cx| {
+            store.prune(
+                |key| !loaded || known.contains(key),
+                |key| running.contains(key),
+                KEPT_SESSION_LOGS,
+                cx,
+            )
+        });
     }
 }

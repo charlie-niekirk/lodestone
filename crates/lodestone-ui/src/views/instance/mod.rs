@@ -143,10 +143,9 @@ impl Render for InstanceView {
             .unwrap_or(0);
         let running = item.state.is_running();
         let launching = matches!(item.state, InstanceState::Launching { .. });
-        let installing = matches!(
-            item.state,
-            InstanceState::Installing { .. } | InstanceState::Stopping
-        );
+        let installing = matches!(item.state, InstanceState::Installing { .. });
+        // Stopping: the button becomes "Force stop" (a second stop request kills the game).
+        let stopping = item.state == InstanceState::Stopping;
         let muted = cx.theme().muted_foreground;
         let model = self.model.clone();
         let key = self.key.clone();
@@ -218,7 +217,7 @@ impl Render for InstanceView {
                     )
                     .child(
                         Button::new("instance-play")
-                            .icon(Icon::new(if running || launching {
+                            .icon(Icon::new(if running || launching || stopping {
                                 IconName::Square
                             } else {
                                 IconName::Play
@@ -226,11 +225,11 @@ impl Render for InstanceView {
                             .label(match &item.state {
                                 InstanceState::Running => "Stop",
                                 InstanceState::Launching { .. } => "Cancel",
-                                InstanceState::Stopping => "Stopping…",
+                                InstanceState::Stopping => "Force stop",
                                 _ => "Play",
                             })
                             .map(|b| {
-                                if running || launching {
+                                if running || launching || stopping {
                                     b.danger()
                                 } else {
                                     b.primary()

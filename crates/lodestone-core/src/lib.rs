@@ -39,7 +39,11 @@ pub use events::{CoreEvent, EVENT_CAPACITY, EventReceiver};
 pub use instances::InstancesApi;
 pub use java::JavaApi;
 pub use jobs::{JobSnapshot, JobState, PROGRESS_INTERVAL, RECENT_JOBS};
-pub use launch::{Activity, DryRun, LOG_HISTORY, LaunchApi, PlayOptions, RunningGame};
+pub use launch::{
+    Activity, DryRun, KEPT_SESSION_LOGS, LOG_HISTORY, LaunchApi, LaunchSnapshot, PlayOptions,
+    RunningGame,
+};
+pub use lodestone_launch::KILL_GRACE;
 pub use task::CoreTask;
 pub use versions::{VersionList, VersionSummary, VersionsApi};
 

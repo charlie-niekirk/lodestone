@@ -33,6 +33,7 @@ impl AccountsApi {
         self.services.accounts.clone()
     }
 
+    /// A change to the saved accounts: runs to completion even if the task is dropped.
     fn change<T, F>(&self, f: impl FnOnce(AccountManager) -> F) -> CoreTask<T>
     where
         T: Send + 'static,
@@ -40,6 +41,20 @@ impl AccountsApi {
     {
         let services = self.services.clone();
         let work = f(self.manager());
+        self.services.mutation(async move {
+            let out = work.await?;
+            services.emit(CoreEvent::AccountsChanged);
+            Ok(out)
+        })
+    }
+
+    /// Finishing a sign-in waits for the user, so dropping the task cancels it (closing the
+    /// sign-in dialog). The account is saved in one step at the end.
+    fn sign_in<F>(&self, work: F) -> CoreTask<Account>
+    where
+        F: Future<Output = Result<Account>> + Send + 'static,
+    {
+        let services = self.services.clone();
         self.services.task(async move {
             let out = work.await?;
             services.emit(CoreEvent::AccountsChanged);
@@ -86,7 +101,8 @@ impl AccountsApi {
     }
 
     pub fn finish_device_code(&self, prompt: DeviceCodePrompt) -> CoreTask<Account> {
-        self.change(|m| async move { m.finish_device_code(prompt).await })
+        let m = self.manager();
+        self.sign_in(async move { m.finish_device_code(prompt).await })
     }
 
     pub fn begin_browser(&self) -> CoreTask<BrowserSignIn> {
@@ -95,7 +111,8 @@ impl AccountsApi {
     }
 
     pub fn finish_browser(&self, sign_in: BrowserSignIn) -> CoreTask<Account> {
-        self.change(|m| async move { m.finish_browser(sign_in).await })
+        let m = self.manager();
+        self.sign_in(async move { m.finish_browser(sign_in).await })
     }
 
     /// Add (or return) the offline development account `name`. Debug builds only.

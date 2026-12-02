@@ -314,10 +314,9 @@ impl LibraryView {
         let model = self.model.clone();
         let running = item.state.is_running();
         let launching = matches!(item.state, InstanceState::Launching { .. });
-        let installing = matches!(
-            item.state,
-            InstanceState::Installing { .. } | InstanceState::Stopping
-        );
+        let installing = matches!(item.state, InstanceState::Installing { .. });
+        // Stopping: the button becomes "Force stop" (a second stop request kills the game).
+        let stopping = item.state == InstanceState::Stopping;
 
         let status: AnyElement = match &item.state {
             InstanceState::Installing { progress } => h_flex()
@@ -381,20 +380,22 @@ impl LibraryView {
             let key = key.clone();
             Button::new(format!("play-{key}"))
                 .small()
-                .icon(Icon::new(if running || launching {
+                .icon(Icon::new(if running || launching || stopping {
                     IconName::Square
                 } else {
                     IconName::Play
                 }))
                 .tooltip(if running {
                     "Stop"
+                } else if stopping {
+                    "Force stop"
                 } else if launching {
                     "Cancel"
                 } else {
                     "Play"
                 })
                 .map(|b| {
-                    if running || launching {
+                    if running || launching || stopping {
                         b.danger()
                     } else {
                         b.primary()

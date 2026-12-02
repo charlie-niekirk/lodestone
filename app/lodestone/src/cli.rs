@@ -1,9 +1,11 @@
 //! Headless commands: `versions`, `create`, `launch`, all through [`lodestone_core::Core`].
 
 use lodestone_core::types::{
-    Error, InstanceId, Loader, McVersion, ProgressEvent, ProgressKind, Result,
+    Error, InstanceId, JobId, Loader, McVersion, ProgressEvent, ProgressKind, Result,
 };
-use lodestone_core::{Core, CoreEvent, NewInstance, PlayOptions, is_render_ready};
+use lodestone_core::{
+    Activity, Core, CoreEvent, JobState, KILL_GRACE, NewInstance, PlayOptions, is_render_ready,
+};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -99,6 +101,66 @@ impl ProgressPrinter {
     }
 }
 
+enum Outcome {
+    RenderReady,
+    TimedOut,
+    Interrupted,
+}
+
+/// How long after a stop request `launch` waits for the game before giving up: the core
+/// SIGKILLs it after [`KILL_GRACE`], so this only trips if even that fails.
+const STOP_BACKSTOP: Duration = Duration::from_secs(KILL_GRACE.as_secs() + 15);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Ask the game to stop (or cancel the install) and bound the wait for it.
+fn stop(
+    core: &Core,
+    id: &InstanceId,
+    job: JobId,
+    stopping: &mut Option<Outcome>,
+    why: Outcome,
+    deadline: &mut Option<tokio::time::Instant>,
+) {
+    *stopping = Some(why);
+    *deadline = Some(tokio::time::Instant::now() + STOP_BACKSTOP);
+    if core.launch().kill(id).is_err() {
+        // Not running (yet): cancel the launch job instead.
+        core.cancel(job);
+    }
+}
+
+/// After dropped events: if the launch job ended unseen, the exit code to return.
+fn settle_after_lag(
+    core: &Core,
+    id: &InstanceId,
+    job: JobId,
+    started: bool,
+) -> Result<Option<ExitCode>> {
+    if started || !matches!(core.launch().activity(id), Activity::Idle) {
+        return Ok(None);
+    }
+    match core.job(job).map(|j| j.state) {
+        Some(JobState::Failed { message, .. }) => Err(Error::other(message)),
+        Some(JobState::Cancelled) => {
+            eprintln!("==> Cancelled");
+            Ok(Some(ExitCode::from(130)))
+        }
+        // The job finished, so the game started and has already exited again.
+        Some(JobState::Finished) => {
+            eprintln!("==> Game exited (its exit status was among the dropped events)");
+            Ok(Some(ExitCode::FAILURE))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub async fn launch(core: Core, args: LaunchArgs) -> Result<ExitCode> {
     let id = InstanceId::new(&args.id);
     if args.dry_run {
@@ -120,22 +182,31 @@ pub async fn launch(core: Core, args: LaunchArgs) -> Result<ExitCode> {
     )?;
     eprintln!("==> Launching {id}");
 
-    enum Outcome {
-        RenderReady,
-        TimedOut,
-        Interrupted,
-    }
+    // Every Ctrl-C, as a stream: the first stops the game (or cancels the install), a second
+    // one force-kills it. The game runs in its own process group, so Ctrl-C only reaches us.
+    let (interrupt_tx, mut interrupts) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let forward = tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if interrupt_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    let _forward = AbortOnDrop(forward);
+
     let mut printer = ProgressPrinter::default();
     // Counted from when the game starts (after any install), like before.
     let mut deadline: Option<tokio::time::Instant> = None;
     let mut stopping: Option<Outcome> = None;
-    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut started = false;
 
     let exit = loop {
-        let timeout = async {
+        // Before a stop: the --timeout. After one: how long we wait for the game to go (the
+        // core escalates to SIGKILL after KILL_GRACE; this is only a backstop).
+        let timer = async {
             match deadline {
-                Some(d) if stopping.is_none() => tokio::time::sleep_until(d).await,
-                _ => std::future::pending().await,
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
             }
         };
         tokio::select! {
@@ -153,40 +224,65 @@ pub async fn launch(core: Core, args: LaunchArgs) -> Result<ExitCode> {
                 }
                 Some(CoreEvent::GameStarted { instance }) if instance == id => {
                     eprintln!("==> Game started");
-                    deadline = args.timeout.map(|t| tokio::time::Instant::now() + t);
+                    started = true;
+                    if stopping.is_none() {
+                        deadline = args.timeout.map(|t| tokio::time::Instant::now() + t);
+                    }
                 }
                 Some(CoreEvent::Log { instance, line }) if instance == id => {
                     println!("{}", line.display());
                     if args.quit_after_render && stopping.is_none() && is_render_ready(&line) {
                         eprintln!("==> Render-ready: {:?}; stopping the game", line.text());
-                        stopping = Some(Outcome::RenderReady);
-                        core.launch().kill(&id)?;
+                        stop(&core, &id, job, &mut stopping, Outcome::RenderReady, &mut deadline);
                     }
                 }
-                Some(CoreEvent::GameExited { instance, exit }) if instance == id => break exit,
+                Some(CoreEvent::GameExited { instance, exit }) if instance == id => break Some(exit),
                 Some(CoreEvent::Lagged { missed }) => {
                     eprintln!("    warning: {missed} launcher events were dropped");
+                    // The end of the launch may have been among them: ask the core.
+                    if let Some(code) = settle_after_lag(&core, &id, job, started)? {
+                        return Ok(code);
+                    }
+                    if matches!(core.launch().activity(&id), Activity::Idle) && started {
+                        break None;
+                    }
                 }
                 Some(_) => {}
                 None => return Err(Error::other("the launcher core stopped")),
             },
-            () = timeout => {
-                eprintln!("==> Timed out; stopping the game");
-                stopping = Some(Outcome::TimedOut);
-                core.launch().kill(&id)?;
+            () = timer => {
+                if stopping.is_none() {
+                    eprintln!("==> Timed out; stopping the game");
+                    stop(&core, &id, job, &mut stopping, Outcome::TimedOut, &mut deadline);
+                } else {
+                    return Err(Error::Process(format!(
+                        "the game did not exit within {}s of being stopped",
+                        STOP_BACKSTOP.as_secs()
+                    )));
+                }
             }
-            // The game runs in its own process group, so Ctrl-C only reaches us: stop it
-            // (or cancel the install), then wait for it to end.
-            _ = &mut ctrl_c, if stopping.is_none() => {
-                eprintln!("==> Interrupted; stopping the game");
-                stopping = Some(Outcome::Interrupted);
-                if core.launch().kill(&id).is_err() {
-                    core.cancel(job);
+            Some(()) = interrupts.recv() => {
+                if stopping.is_none() {
+                    eprintln!("==> Interrupted; stopping the game (Ctrl-C again to kill it)");
+                    stop(&core, &id, job, &mut stopping, Outcome::Interrupted, &mut deadline);
+                } else {
+                    eprintln!("==> Killing the game");
+                    stopping = Some(Outcome::Interrupted);
+                    // A second stop request force-kills (SIGKILL to the group).
+                    let _ = core.launch().kill(&id);
                 }
             }
         }
     };
 
+    let Some(exit) = exit else {
+        eprintln!("==> Game exited (its exit status was among the dropped events)");
+        return Ok(match stopping {
+            Some(Outcome::RenderReady) => ExitCode::SUCCESS,
+            Some(Outcome::Interrupted) => ExitCode::from(130),
+            _ => ExitCode::FAILURE,
+        });
+    };
     match stopping {
         Some(Outcome::RenderReady) => {
             eprintln!("    stopped after {:.1}s", exit.duration.as_secs_f64());
