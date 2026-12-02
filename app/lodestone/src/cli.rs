@@ -9,8 +9,8 @@ use lodestone_launch::{
 use lodestone_net::HttpClient;
 use lodestone_store::DataDirs;
 use lodestone_types::{
-    Error, InstanceId, LaunchIdentity, Loader, McVersion, Platform, ProgressKind, ProgressSink,
-    Result,
+    AccountId, AccountKind, Error, InstanceId, LaunchIdentity, Loader, McVersion, Platform,
+    PlayerProfile, ProgressKind, ProgressSink, Result, Secret,
 };
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -97,6 +97,30 @@ async fn identity(
     accounts.launch_identity(&account.id).await
 }
 
+/// A stand-in identity for `--dry-run`: no account is read, created or refreshed.
+fn placeholder_identity(dev_offline: Option<&str>) -> LaunchIdentity {
+    let name = dev_offline.unwrap_or("Player");
+    let uuid = lodestone_auth::offline_uuid(name);
+    let id = AccountId::new(uuid.simple().to_string());
+    let (kind, user_type, token) = match dev_offline {
+        Some(_) => (AccountKind::DevOffline, "legacy", "0"),
+        None => (AccountKind::Microsoft, "msa", "<access token>"),
+    };
+    LaunchIdentity {
+        kind,
+        profile: PlayerProfile {
+            id,
+            uuid: uuid.hyphenated().to_string(),
+            name: name.to_owned(),
+            skin_url: None,
+        },
+        access_token: Secret::new(token),
+        user_type: user_type.to_owned(),
+        xuid: None,
+        client_id: None,
+    }
+}
+
 /// Prints install progress to stderr: stage names, then a throttled items/bytes line.
 fn progress_printer() -> ProgressSink {
     struct State {
@@ -154,7 +178,11 @@ pub async fn launch(args: LaunchArgs) -> Result<ExitCode> {
     let http = HttpClient::new()?;
     let deps = LaunchDeps::new(dirs.clone(), http.clone());
 
-    let identity = identity(&dirs, &http, args.dev_offline.as_deref()).await?;
+    let identity = if args.dry_run {
+        placeholder_identity(args.dev_offline.as_deref())
+    } else {
+        identity(&dirs, &http, args.dev_offline.as_deref()).await?
+    };
 
     eprintln!(
         "==> Resolving {} for {}",
@@ -219,6 +247,7 @@ pub async fn launch(args: LaunchArgs) -> Result<ExitCode> {
     enum Outcome {
         RenderReady(String),
         TimedOut,
+        Interrupted,
         Exited,
     }
     let outcome = loop {
@@ -233,6 +262,8 @@ pub async fn launch(args: LaunchArgs) -> Result<ExitCode> {
                 None => break Outcome::Exited,
             },
             () = &mut sleep => break Outcome::TimedOut,
+            // The game runs in its own process group, so Ctrl-C only reaches us: stop it.
+            _ = tokio::signal::ctrl_c() => break Outcome::Interrupted,
         }
     };
 
@@ -250,8 +281,25 @@ pub async fn launch(args: LaunchArgs) -> Result<ExitCode> {
             game.wait().await?;
             Ok(ExitCode::FAILURE)
         }
+        Outcome::Interrupted => {
+            eprintln!("==> Interrupted; stopping the game");
+            game.kill()?;
+            game.wait().await?;
+            Ok(ExitCode::from(130))
+        }
         Outcome::Exited => {
-            let exit = game.wait().await?;
+            // The output has ended; the timeout still bounds waiting for the exit (and the
+            // post-exit hook). Giving up drops the game, which kills what is left of it.
+            let exit = match deadline {
+                Some(d) => match tokio::time::timeout_at(d, game.wait()).await {
+                    Ok(exit) => exit?,
+                    Err(_) => {
+                        eprintln!("==> Timed out waiting for the game to exit; stopped it");
+                        return Ok(ExitCode::FAILURE);
+                    }
+                },
+                None => game.wait().await?,
+            };
             eprintln!(
                 "==> Game exited (code {:?}, signal {:?}) after {:.1}s",
                 exit.code,

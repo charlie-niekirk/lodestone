@@ -140,7 +140,6 @@ struct Env {
     dirs: DataDirs,
     deps: LaunchDeps,
     versions: VersionService,
-    java: std::path::PathBuf,
 }
 
 fn env(upstream: &Upstream) -> Env {
@@ -151,13 +150,11 @@ fn env(upstream: &Upstream) -> Env {
     let versions = deps
         .versions()
         .with_manifest_url(format!("{}/manifest.json", upstream.uri()));
-    let java = common::fake_java(&tmp.path().join("jdk"), "aarch64");
     Env {
         _tmp: tmp,
         dirs,
         deps,
         versions,
-        java,
     }
 }
 
@@ -215,7 +212,16 @@ async fn install_downloads_verifies_extracts_and_is_idempotent() {
                 .all(|d| d.url.starts_with(lodestone_meta::RESOURCES_URL))
         );
         redirect_assets(&mut plan, &up.uri());
-        plan.java_override = Some(env.java.clone());
+        // The override must match the plan's arch, or install falls back to a managed
+        // runtime (from the network).
+        let arch = match plan.platform.arch {
+            lodestone_types::Arch::Aarch64 => "aarch64",
+            _ => "x86_64",
+        };
+        plan.java_override = Some(common::fake_java(
+            &env._tmp.path().join(format!("jdk-{arch}")),
+            arch,
+        ));
         plan
     };
 
@@ -264,7 +270,8 @@ async fn install_downloads_verifies_extracts_and_is_idempotent() {
         installed.classpath,
         vec![lib.clone(), d.versions().join("test-1/test-1.jar")]
     );
-    assert_eq!(installed.java.java, env.java);
+    let java = plan.java_override.clone().unwrap();
+    assert_eq!(installed.java.java, java);
     assert!(instance.minecraft_dir().is_dir());
 
     // The command line uses what was installed.
@@ -275,7 +282,7 @@ async fn install_downloads_verifies_extracts_and_is_idempotent() {
         &common::identity(),
     )
     .unwrap();
-    assert_eq!(launch.program, env.java);
+    assert_eq!(launch.program, java);
     assert!(launch.args.contains(&virt.to_string_lossy().into_owned()));
     assert!(launch.args.contains(&format!(
         "-Dlog4j.configurationFile={}",
@@ -313,6 +320,65 @@ async fn install_downloads_verifies_extracts_and_is_idempotent() {
         })
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[tokio::test]
+async fn a_java_override_of_the_wrong_arch_is_not_used() {
+    // An arm64 JDK as the override for a version that runs as x86_64 under Rosetta: install
+    // must not launch it. Here it falls back to the managed x86_64 runtime, which (with
+    // Rosetta reported missing) fails before any download — never an arch mismatch.
+    let up = Upstream::start(&[]).await;
+    let mut env = env(&up);
+    let arm_java = common::fake_java(&env._tmp.path().join("arm-jdk"), "aarch64");
+    let apple_silicon = Platform {
+        os: lodestone_types::Os::MacOs,
+        arch: lodestone_types::Arch::Aarch64,
+    };
+    env.deps.java = lodestone_java::RuntimeManager::new(
+        env.dirs.clone(),
+        HttpClient::new().unwrap(),
+        env.deps.downloads.clone(),
+    )
+    .with_host(apple_silicon)
+    .with_rosetta_installed(false);
+    let instance = InstanceManager::new(env.dirs.clone())
+        .create(NewInstance {
+            name: "Test".into(),
+            group: None,
+            game_version: McVersion::new("test-1"),
+            loader: Loader::Vanilla,
+            loader_version: None,
+            icon: None,
+        })
+        .await
+        .unwrap();
+    let mut plan = plan_install(&env.versions, "test-1", &instance, Platform::current())
+        .await
+        .unwrap();
+    redirect_assets(&mut plan, &up.uri());
+    plan.platform = Platform {
+        os: lodestone_types::Os::MacOs,
+        arch: lodestone_types::Arch::X86_64,
+    };
+    plan.java_override = Some(arm_java);
+
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let w2 = warnings.clone();
+    let sink = ProgressSink::new(lodestone_types::JobId(1), move |e| {
+        if let ProgressKind::Warning { text } = e.kind {
+            w2.lock().unwrap().push(text);
+        }
+    });
+    let err = install(&plan, &env.deps, &sink).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+    assert!(err.to_string().contains("Rosetta"), "{err}");
+    let warnings = warnings.lock().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("built for Aarch64") && w.contains("own X86_64 Java")),
+        "{warnings:?}"
+    );
 }
 
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {

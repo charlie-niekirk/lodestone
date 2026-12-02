@@ -413,7 +413,7 @@ pub async fn install(
         .download_all(plan.downloads.clone(), progress)
         .await?;
     for path in &plan.local_only {
-        if !path.is_file() {
+        if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()) {
             return Err(Error::NotFound(format!(
                 "{} (it has no download; reinstall the mod loader)",
                 path.display()
@@ -458,22 +458,34 @@ pub async fn install(
     }
 
     progress.stage("Preparing Java");
-    let java = deps
+    let arch = plan.platform.arch;
+    let mut java = deps
         .java
-        .ensure_with(
-            &plan.java,
-            plan.platform.arch,
-            plan.java_override.as_deref(),
-            progress,
-        )
+        .ensure_with(&plan.java, arch, plan.java_override.as_deref(), progress)
         .await?;
-    if java.arch != plan.platform.arch {
+    if java.arch != arch && plan.java_override.is_some() {
+        // The natives were chosen for `arch`; a JVM of another architecture cannot load them
+        // (typically an arm64 JDK for a version that needs x86_64 under Rosetta).
         progress.warning(format!(
-            "Java at {} is built for {:?}, but this version runs as {:?}",
+            "the Java override {} is built for {:?}, but this version runs as {:?}; \
+             using Lodestone's own {:?} Java instead",
             java.java.display(),
             java.arch,
-            plan.platform.arch
+            arch,
+            arch
         ));
+        java = deps
+            .java
+            .ensure_with(&plan.java, arch, None, progress)
+            .await?;
+    }
+    if java.arch != arch {
+        return Err(Error::Unsupported(format!(
+            "Java at {} is built for {:?}, but this version needs {:?}",
+            java.java.display(),
+            java.arch,
+            arch
+        )));
     }
     Ok(Installed::assume(plan, &deps.dirs, java))
 }

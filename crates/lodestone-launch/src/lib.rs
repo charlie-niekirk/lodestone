@@ -34,6 +34,6 @@ pub use install::{
 };
 pub use lodestone_types as types;
 pub use log4j::{Level, Log4jParser, LogLine, Stream};
-pub use process::{GameExit, GameProcess, Hooks, spawn};
+pub use process::{GameExit, GameProcess, HOOK_TIMEOUT, Hooks, KILL_GRACE, spawn};
 pub use ready::{RENDER_READY_PATTERNS, is_render_ready};
 pub use versions::{MANIFEST_FILE, VersionService};

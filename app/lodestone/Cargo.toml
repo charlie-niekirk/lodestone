@@ -22,7 +22,7 @@ lodestone-net.workspace = true
 lodestone-store.workspace = true
 lodestone-types.workspace = true
 lodestone-ui.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

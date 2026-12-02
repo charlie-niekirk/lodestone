@@ -119,7 +119,7 @@ const EVENT_END: &[u8] = b"</log4j:Event>";
 const CDATA_START: &[u8] = b"<![CDATA[";
 const CDATA_END: &[u8] = b"]]>";
 /// A line longer than this without a newline is emitted as it is.
-const MAX_LINE: usize = 64 * 1024;
+pub(crate) const MAX_LINE: usize = 64 * 1024;
 /// An unterminated event longer than this is given up on and emitted as raw text.
 const MAX_EVENT: usize = 4 * 1024 * 1024;
 

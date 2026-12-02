@@ -129,9 +129,10 @@ impl VersionService {
     /// One JSON, without merging.
     async fn load_one(&self, id: &str) -> Result<VersionJson> {
         let path = self.json_path(id)?;
+        let on_disk = is_file(&path).await;
         // Prefer the cached manifest so a launch with everything on disk needs no network.
         let mut manifest = self.cached_manifest().await;
-        if manifest.as_ref().and_then(|m| m.find(id)).is_none() && !path.is_file() {
+        if manifest.as_ref().and_then(|m| m.find(id)).is_none() && !on_disk {
             manifest = Some(self.manifest(Duration::ZERO).await?);
         }
         let entry = manifest.as_ref().and_then(|m| m.find(id)).cloned();
@@ -153,7 +154,7 @@ impl VersionService {
                         .await?;
                 }
             }
-            None if path.is_file() => {}
+            None if on_disk => {}
             None => {
                 return Err(Error::NotFound(format!(
                     "Minecraft version `{id}` is not in the version manifest"
@@ -185,6 +186,10 @@ async fn read_cached(path: &Path) -> Option<(Vec<u8>, SystemTime)> {
     let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let bytes = tokio::fs::read(path).await.ok()?;
     Some((bytes, modified))
+}
+
+async fn is_file(path: &Path) -> bool {
+    tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file())
 }
 
 fn age(modified: SystemTime) -> Duration {

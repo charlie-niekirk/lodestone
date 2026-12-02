@@ -23,6 +23,12 @@ BIN=$(pwd)/target/debug/lodestone
 CACHE=$(pwd)/.lodestone-dev/cache
 mkdir -p "$CACHE"
 
+# On Ctrl-C (the CLI stops the game first) remove the data dir of the launch in progress.
+data=
+cleanup() { if [[ -n $data && ${SMOKE_KEEP:-0} != 1 ]]; then rm -rf "$data"; fi; }
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 status=0
 for spec in "${VERSIONS[@]}"; do
   loader=vanilla
@@ -47,10 +53,11 @@ for spec in "${VERSIONS[@]}"; do
   if id=$("$BIN" create --name "smoke-$v" --version "$v") &&
     "$BIN" launch "$id" --dev-offline Smoke --quit-after-render --timeout "$TIMEOUT"; then
     echo "    PASS $spec"
-    [[ ${SMOKE_KEEP:-0} == 1 ]] || rm -rf "$data"
+    cleanup
   else
     echo "    FAIL $spec (data kept for inspection: $data)" >&2
     status=1
   fi
+  data=
 done
 exit $status

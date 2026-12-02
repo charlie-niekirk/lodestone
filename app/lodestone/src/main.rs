@@ -45,7 +45,8 @@ enum Command {
         /// Instance id (see `instance.toml` directories under the data dir).
         id: String,
         /// Resolve everything and print the command line (token redacted) without installing
-        /// game files or starting the game. Version metadata is still fetched.
+        /// game files or starting the game. Version metadata is still fetched; accounts are
+        /// not touched (a placeholder identity is used).
         #[arg(long)]
         dry_run: bool,
         /// Launch with an offline development profile of this name (debug builds only).
@@ -55,7 +56,8 @@ enum Command {
         /// game exits first). See `lodestone_launch::RENDER_READY_PATTERNS`.
         #[arg(long)]
         quit_after_render: bool,
-        /// Kill the game after this many seconds and exit 1.
+        /// Stop the game after this many seconds and exit 1. Counted from when the game
+        /// starts (after any install); it also bounds waiting for the game to exit.
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
     },

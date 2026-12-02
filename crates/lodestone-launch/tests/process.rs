@@ -38,7 +38,61 @@ fn hooks(dir: &Path, pre: Option<&str>, post: Option<&str>) -> Hooks {
         post_exit: post.map(str::to_owned),
         env: BTreeMap::from([("INST_DIR".to_owned(), dir.display().to_string())]),
         cwd: Some(dir.to_path_buf()),
+        ..Hooks::default()
     }
+}
+
+fn write_script(path: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+fn pid_alive(pid: i32) -> bool {
+    rustix::process::Pid::from_raw(pid)
+        .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+}
+
+/// Polls until `pid` is gone (an orphan is reaped by init shortly after it dies).
+async fn gone(pid: i32) -> bool {
+    for _ in 0..100 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// A game behind a wrapper that forks it (no `exec`), so the game is the wrapper's child.
+/// Returns the game's pid once it has started.
+async fn forked_game(dir: &Path, game_body: &str) -> (lodestone_launch::GameProcess, i32) {
+    let pid_file = dir.join("game.pid");
+    let java = write_script(
+        &dir.join("fake-java"),
+        &format!(
+            "echo $$ > '{}'\necho started\n{game_body}",
+            pid_file.display()
+        ),
+    );
+    let wrapper = write_script(&dir.join("wrapper"), "\"$@\"\necho wrapper-exiting\n");
+    let mut p = plan(java, dir.join("g"), &[]);
+    p.wrapper = Some(vec![wrapper.display().to_string()]);
+    let mut game = spawn(&p, &Hooks::default()).await.unwrap();
+    let mut logs = game.logs();
+    let first = tokio::time::timeout(Duration::from_secs(10), logs.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.text(), "started");
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid_alive(pid));
+    (game, pid)
 }
 
 async fn collect(game: &mut lodestone_launch::GameProcess) -> Vec<LogLine> {
@@ -171,7 +225,7 @@ async fn kill_stops_the_game_and_is_not_abnormal() {
         .unwrap();
     assert!(exit.killed);
     assert!(!exit.abnormal);
-    assert_eq!(exit.signal, Some(9));
+    assert_eq!(exit.signal, Some(15), "SIGTERM first");
     assert!(exit.duration < Duration::from_secs(10));
     assert!(exit.crash_report.is_none());
     // The stream ends once the game is gone.
@@ -236,4 +290,160 @@ async fn wrapper_command_runs_the_game() {
     let lines = collect(&mut game).await;
     assert_eq!(lines[0].text(), "wrapped: yes arg1");
     assert_eq!(game.wait().await.unwrap().code, Some(0));
+}
+
+#[tokio::test]
+async fn kill_stops_a_game_forked_by_its_wrapper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut game, pid) = forked_game(tmp.path(), "exec sleep 60\n").await;
+    game.kill().unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(10), game.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit.killed && !exit.abnormal);
+    assert!(gone(pid).await, "the wrapper's child must be stopped too");
+}
+
+#[tokio::test]
+async fn kill_escalates_to_sigkill_when_sigterm_is_ignored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut game, pid) =
+        forked_game(tmp.path(), "trap '' TERM\nwhile :; do sleep 0.1; done\n").await;
+    let asked = std::time::Instant::now();
+    game.kill().unwrap();
+    let exit = tokio::time::timeout(
+        lodestone_launch::KILL_GRACE + Duration::from_secs(10),
+        game.wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(exit.killed);
+    // The wrapper dies on SIGTERM; `wait` returns only once its stubborn child is gone too.
+    assert!(!pid_alive(pid) || gone(pid).await);
+    assert!(asked.elapsed() >= lodestone_launch::KILL_GRACE);
+}
+
+#[tokio::test]
+async fn dropping_a_running_game_stops_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (game, pid) = forked_game(tmp.path(), "exec sleep 60\n").await;
+    drop(game);
+    assert!(
+        gone(pid).await,
+        "dropping the GameProcess must not orphan the game"
+    );
+}
+
+#[tokio::test]
+async fn post_exit_hook_runs_after_leftover_processes_are_stopped() {
+    // The wrapper exits by itself while a process it started in the background lives on.
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("bg.pid");
+    let java = write_script(
+        &tmp.path().join("fake-java"),
+        &format!(
+            "sleep 60 >/dev/null 2>&1 &\necho $! > '{}'\necho done\n",
+            pid_file.display()
+        ),
+    );
+    let seen = tmp.path().join("bg-alive-in-hook");
+    let post = format!(
+        "kill -0 $(cat '{}') 2>/dev/null && touch '{}'; true",
+        pid_file.display(),
+        seen.display()
+    );
+    let game = spawn(
+        &plan(java, tmp.path().join("g"), &[]),
+        &hooks(tmp.path(), None, Some(&post)),
+    )
+    .await
+    .unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(20), game.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit.code, Some(0));
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(gone(pid).await);
+    assert!(
+        !seen.exists(),
+        "the post-exit hook ran while a game process was alive"
+    );
+}
+
+#[tokio::test]
+async fn a_hook_that_never_finishes_times_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("game-ran");
+    let java = script(tmp.path(), &format!("touch '{}'\n", marker.display()));
+    let mut h = hooks(tmp.path(), Some("sleep 30"), None);
+    h.timeout = Duration::from_secs(1);
+    let err = tokio::time::timeout(
+        Duration::from_secs(10),
+        spawn(&plan(java, tmp.path().join("g"), &[]), &h),
+    )
+    .await
+    .expect("the hook timeout must bound the launch")
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Process);
+    assert!(err.to_string().contains("did not finish"), "{err}");
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
+async fn a_hook_that_backgrounds_a_process_does_not_hang_the_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let java = script(tmp.path(), "echo ok\n");
+    let h = hooks(tmp.path(), Some("echo from-hook; sleep 20 &"), None);
+    let game = tokio::time::timeout(
+        Duration::from_secs(10),
+        spawn(&plan(java, tmp.path().join("g"), &[]), &h),
+    )
+    .await
+    .expect("a backgrounded child must not keep the hook running")
+    .unwrap();
+    assert_eq!(game.wait().await.unwrap().code, Some(0));
+}
+
+#[tokio::test]
+async fn a_jvm_fatal_error_log_is_reported_as_the_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let java = script(
+        tmp.path(),
+        "echo '# A fatal error has been detected' > hs_err_pid4242.log\nexit 134\n",
+    );
+    let game = spawn(&plan(java, tmp.path().join("g"), &[]), &Hooks::default())
+        .await
+        .unwrap();
+    let exit = game.wait().await.unwrap();
+    assert!(exit.abnormal);
+    assert_eq!(
+        exit.crash_report.unwrap(),
+        tmp.path().join("g").join("hs_err_pid4242.log")
+    );
+}
+
+#[tokio::test]
+async fn overlong_stderr_lines_are_split() {
+    let tmp = tempfile::tempdir().unwrap();
+    let java = script(
+        tmp.path(),
+        "head -c 200000 /dev/zero | tr '\\0' x >&2\necho >&2\necho tail >&2\n",
+    );
+    let mut game = spawn(&plan(java, tmp.path().join("g"), &[]), &Hooks::default())
+        .await
+        .unwrap();
+    let lines = collect(&mut game).await;
+    game.wait().await.unwrap();
+    let xs: Vec<&LogLine> = lines.iter().filter(|l| l.text().starts_with('x')).collect();
+    assert!(xs.len() >= 4, "{}", xs.len());
+    assert!(xs.iter().all(|l| l.text().len() <= 64 * 1024));
+    assert_eq!(xs.iter().map(|l| l.text().len()).sum::<usize>(), 200_000);
+    assert_eq!(lines.last().unwrap().text(), "tail");
 }

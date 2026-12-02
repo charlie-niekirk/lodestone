@@ -4697,6 +4697,7 @@ dependencies = [
  "lodestone-store",
  "lodestone-types",
  "pretty_assertions",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

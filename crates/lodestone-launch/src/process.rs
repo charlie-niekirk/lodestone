@@ -1,7 +1,7 @@
 //! Spawning the game, streaming its logs and reporting how it exited.
 
 use crate::command::{LaunchPlan, redact_with};
-use crate::log4j::{Log4jParser, LogLine, Stream};
+use crate::log4j::{Log4jParser, LogLine, MAX_LINE, Stream};
 use futures::Stream as FuturesStream;
 use lodestone_instance::{EffectiveSettings, Instance};
 use lodestone_types::{Error, Result, Secret};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -20,18 +20,67 @@ const LOG_BUFFER_LINES: usize = 20_000;
 /// How long `wait` lets the log readers drain after the game exits (a wrapper's child may
 /// keep the pipes open).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long [`GameProcess::kill`]'s SIGTERM has before the game's process group gets SIGKILL.
+pub const KILL_GRACE: Duration = Duration::from_secs(5);
+/// How long a hook may run before it is killed and the launch fails.
+pub const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a finished hook's output is still read (a process it left running in the
+/// background may hold the pipes open forever).
+const HOOK_DRAIN: Duration = Duration::from_millis(500);
+
+/// Signals to a whole process group: the game, a wrapper and anything either of them started.
+#[cfg(unix)]
+mod group {
+    use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+
+    fn pid(pgid: u32) -> Option<Pid> {
+        i32::try_from(pgid).ok().and_then(Pid::from_raw)
+    }
+
+    pub fn terminate(pgid: u32) {
+        if let Some(p) = pid(pgid) {
+            let _ = kill_process_group(p, Signal::TERM);
+        }
+    }
+
+    pub fn kill(pgid: u32) {
+        if let Some(p) = pid(pgid) {
+            let _ = kill_process_group(p, Signal::KILL);
+        }
+    }
+
+    /// Whether any process is left in the group.
+    pub fn alive(pgid: u32) -> bool {
+        pid(pgid).is_some_and(|p| test_kill_process_group(p).is_ok())
+    }
+}
 
 /// Shell commands run around the game (the instance's `pre_launch_hook` / `post_exit_hook`).
 ///
 /// They run through `sh -c` (`cmd /C` on Windows) in the game directory with `env` set, using
 /// the MultiMC/Prism variable names (`INST_ID`, `INST_NAME`, `INST_DIR`, `INST_MC_DIR`,
-/// `INST_JAVA`); the post-exit hook also gets `INST_EXIT_CODE`.
-#[derive(Debug, Clone, Default)]
+/// `INST_JAVA`); the post-exit hook also gets `INST_EXIT_CODE`. A hook that runs longer than
+/// `timeout` is killed (with everything it started) and counts as failed. Output is logged;
+/// processes a hook leaves running in the background are not waited for.
+#[derive(Debug, Clone)]
 pub struct Hooks {
     pub pre_launch: Option<String>,
     pub post_exit: Option<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
+    pub timeout: Duration,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            pre_launch: None,
+            post_exit: None,
+            env: BTreeMap::new(),
+            cwd: None,
+            timeout: HOOK_TIMEOUT,
+        }
+    }
 }
 
 impl Hooks {
@@ -54,6 +103,7 @@ impl Hooks {
             post_exit: non_empty(&settings.post_exit_hook),
             env,
             cwd: Some(instance.minecraft_dir()),
+            timeout: HOOK_TIMEOUT,
         }
     }
 }
@@ -73,7 +123,7 @@ fn shell(command: &str) -> Command {
     }
 }
 
-/// Runs a hook to completion; its output goes to the launcher log.
+/// Runs a hook to completion (or until `hooks.timeout`); its output goes to the launcher log.
 async fn run_hook(
     which: &str,
     command: &str,
@@ -84,26 +134,69 @@ async fn run_hook(
     cmd.envs(&hooks.env)
         .envs(extra_env.iter().map(|(k, v)| (*k, v.as_str())))
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(dir) = &hooks.cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd
-        .output()
-        .await
+    let mut child = cmd
+        .spawn()
         .map_err(|e| Error::Process(format!("could not run the {which} hook: {e}")))?;
-    for line in String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .chain(String::from_utf8_lossy(&out.stderr).lines())
+    let pgid = child.id();
+    let mut readers = {
+        let (out, err) = (child.stdout.take(), child.stderr.take());
+        let which = which.to_owned();
+        tokio::spawn(async move {
+            let log = |line: String| tracing::info!(hook = %which, "{line}");
+            tokio::join!(
+                async {
+                    if let Some(p) = out {
+                        read_lines(p, log).await;
+                    }
+                },
+                async {
+                    if let Some(p) = err {
+                        read_lines(p, log).await;
+                    }
+                },
+            );
+        })
+    };
+
+    let status = match tokio::time::timeout(hooks.timeout, child.wait()).await {
+        Ok(status) => {
+            status.map_err(|e| Error::Process(format!("the {which} hook failed: {e}")))?
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pgid) = pgid {
+                group::kill(pgid);
+            }
+            #[cfg(not(unix))]
+            let _ = pgid;
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            readers.abort();
+            return Err(Error::Process(format!(
+                "the {which} hook did not finish within {}s",
+                hooks.timeout.as_secs()
+            )));
+        }
+    };
+    if tokio::time::timeout(HOOK_DRAIN, &mut readers)
+        .await
+        .is_err()
     {
-        tracing::info!(hook = which, "{line}");
+        readers.abort();
     }
-    if out.status.success() {
+    if status.success() {
         Ok(())
     } else {
         Err(Error::Process(format!(
-            "the {which} hook failed ({})",
-            out.status
+            "the {which} hook failed ({status})"
         )))
     }
 }
@@ -116,7 +209,8 @@ pub struct GameExit {
     pub signal: Option<i32>,
     /// Exited unsuccessfully without being asked to ([`GameProcess::kill`]).
     pub abnormal: bool,
-    /// A crash report the game wrote during this run (`crash-reports/` in the game dir).
+    /// The newest crash report the game wrote during this run: `crash-reports/*` or a JVM
+    /// fatal error log (`hs_err_pid*.log`), both in the game dir.
     pub crash_report: Option<PathBuf>,
     pub duration: Duration,
     /// Ended by [`GameProcess::kill`].
@@ -235,26 +329,53 @@ async fn read_stdout(
 }
 
 async fn read_stderr(pipe: impl AsyncRead + Unpin, buffer: Arc<LogBuffer>, secrets: Vec<Secret>) {
-    let mut reader = BufReader::new(pipe);
-    let mut line = Vec::new();
+    read_lines(pipe, |text| {
+        if !text.trim().is_empty() {
+            buffer.push(redact_line(
+                &secrets,
+                LogLine::Raw {
+                    stream: Stream::Stderr,
+                    text,
+                },
+            ));
+        }
+    })
+    .await;
+}
+
+/// Calls `f` with each line of `pipe` (without its line ending). A line longer than
+/// [`MAX_LINE`] is split, so a writer that never sends a newline cannot grow memory.
+async fn read_lines(mut pipe: impl AsyncRead + Unpin, mut f: impl FnMut(String)) {
+    let mut emit = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        f(text.trim_end_matches(['\n', '\r']).to_owned());
+    };
+    let mut chunk = vec![0u8; 16 * 1024];
+    let mut pending: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line).await {
+        match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let text = String::from_utf8_lossy(&line);
-                let text = text.trim_end_matches(['\n', '\r']);
-                if !text.trim().is_empty() {
-                    buffer.push(redact_line(
-                        &secrets,
-                        LogLine::Raw {
-                            stream: Stream::Stderr,
-                            text: text.to_owned(),
-                        },
-                    ));
+            Ok(n) => {
+                let mut start = 0;
+                for (i, b) in chunk[..n].iter().enumerate() {
+                    if *b == b'\n' {
+                        pending.extend_from_slice(&chunk[start..=i]);
+                        emit(&pending);
+                        pending.clear();
+                        start = i + 1;
+                    }
+                }
+                pending.extend_from_slice(&chunk[start..n]);
+                while pending.len() > MAX_LINE {
+                    let rest = pending.split_off(MAX_LINE);
+                    emit(&pending);
+                    pending = rest;
                 }
             }
         }
+    }
+    if !pending.is_empty() {
+        emit(&pending);
     }
 }
 
@@ -268,6 +389,15 @@ pub struct GameProcess {
     started_at: SystemTime,
     game_dir: PathBuf,
     killed: bool,
+    /// The game's process group (Unix): it leads its own group, so a wrapper's children are
+    /// stopped with it.
+    pgid: Option<u32>,
+    /// When [`GameProcess::kill`] sent SIGTERM (the grace period runs from here).
+    term_sent: Option<Instant>,
+    /// SIGKILL already sent to the group.
+    forced: bool,
+    /// Nothing is left in the group; dropping must not signal it any more.
+    group_ended: bool,
 }
 
 impl std::fmt::Debug for GameProcess {
@@ -287,7 +417,9 @@ pub async fn spawn(plan: &LaunchPlan, hooks: &Hooks) -> Result<GameProcess> {
     if let Some(pre) = &hooks.pre_launch {
         run_hook("pre-launch", pre, hooks, &[]).await?;
     }
-    std::fs::create_dir_all(&plan.cwd).map_err(|e| Error::io(&plan.cwd, e))?;
+    tokio::fs::create_dir_all(&plan.cwd)
+        .await
+        .map_err(|e| Error::io(&plan.cwd, e))?;
 
     let mut cmd = match plan.wrapper.as_deref() {
         Some([first, rest @ ..]) => {
@@ -302,7 +434,13 @@ pub async fn spawn(plan: &LaunchPlan, hooks: &Hooks) -> Result<GameProcess> {
         .envs(&plan.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // The game leads a new process group, so stopping it also stops whatever a wrapper
+    // forked. (Ctrl-C in a terminal no longer reaches it directly; the caller stops it.)
+    // TODO(windows): put the game in a job object so a wrapper's children are stopped too.
+    #[cfg(unix)]
+    cmd.process_group(0);
     let started = Instant::now();
     let started_at = SystemTime::now();
     let mut child = cmd.spawn().map_err(|e| {
@@ -314,6 +452,7 @@ pub async fn spawn(plan: &LaunchPlan, hooks: &Hooks) -> Result<GameProcess> {
                 .unwrap_or_else(|| plan.program.display().to_string())
         ))
     })?;
+    let pgid = if cfg!(unix) { child.id() } else { None };
     tracing::info!(pid = child.id(), "game started");
     tracing::debug!(command = %plan.redacted(), "game command line");
 
@@ -348,6 +487,10 @@ pub async fn spawn(plan: &LaunchPlan, hooks: &Hooks) -> Result<GameProcess> {
         started_at,
         game_dir: plan.cwd.clone(),
         killed: false,
+        pgid,
+        term_sent: None,
+        forced: false,
+        group_ended: false,
     })
 }
 
@@ -370,10 +513,23 @@ impl GameProcess {
         }))
     }
 
-    /// Ask the game to stop now (SIGKILL / TerminateProcess). [`wait`](Self::wait) still
-    /// reports the exit; it will not count as abnormal.
+    /// Ask the game to stop. On Unix the game's whole process group (the game, a wrapper and
+    /// anything they started) gets SIGTERM, then SIGKILL [`KILL_GRACE`] later while
+    /// [`wait`](Self::wait) runs; calling `kill` again sends SIGKILL at once. On Windows the
+    /// game process is terminated. [`wait`](Self::wait) still reports the exit; it will not
+    /// count as abnormal. Dropping a running `GameProcess` kills the group too.
     pub fn kill(&mut self) -> Result<()> {
         self.killed = true;
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            if self.term_sent.is_none() {
+                self.term_sent = Some(Instant::now());
+                group::terminate(pgid);
+            } else {
+                self.force_kill();
+            }
+            return Ok(());
+        }
         match self.child.start_kill() {
             Ok(()) => Ok(()),
             // Already exited.
@@ -382,15 +538,69 @@ impl GameProcess {
         }
     }
 
-    /// Wait for the game to exit, let the log readers drain, look for a crash report, then run
-    /// the post-exit hook (a failing hook is logged, not returned).
+    fn force_kill(&mut self) {
+        self.forced = true;
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            group::kill(pgid);
+        }
+        let _ = self.child.start_kill();
+    }
+
+    /// Make sure nothing is left of the game's process group: anything still running (a
+    /// wrapper's child that outlived it) gets SIGTERM, then SIGKILL after [`KILL_GRACE`].
+    async fn end_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let give_up = Instant::now() + KILL_GRACE + Duration::from_secs(5);
+            while group::alive(pgid) {
+                match self.term_sent {
+                    None => {
+                        tracing::info!(pgid, "stopping processes the game left running");
+                        self.term_sent = Some(Instant::now());
+                        group::terminate(pgid);
+                    }
+                    Some(t) if t.elapsed() >= KILL_GRACE => group::kill(pgid),
+                    Some(_) => {}
+                }
+                if Instant::now() >= give_up {
+                    tracing::warn!(pgid, "processes in the game's group did not stop");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        self.group_ended = true;
+    }
+
+    /// Wait for the game to exit, let the log readers drain, make sure nothing it started is
+    /// left running, look for a crash report, then run the post-exit hook (a failing hook is
+    /// logged, not returned).
     pub async fn wait(mut self) -> Result<GameExit> {
-        let status = self
-            .child
-            .wait()
-            .await
-            .map_err(|e| Error::Process(format!("waiting for the game failed: {e}")))?;
+        let status = loop {
+            let escalate_at = match self.term_sent {
+                Some(t) if !self.forced => Some(tokio::time::Instant::from_std(t + KILL_GRACE)),
+                _ => None,
+            };
+            let escalate = async {
+                match escalate_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                status = self.child.wait() => break status
+                    .map_err(|e| Error::Process(format!("waiting for the game failed: {e}")))?,
+                () = escalate => {
+                    tracing::warn!("the game did not stop after SIGTERM; killing it");
+                    self.force_kill();
+                }
+            }
+        };
         let duration = self.started.elapsed();
+        if self.killed {
+            self.end_group().await;
+        }
         if tokio::time::timeout(DRAIN_TIMEOUT, &mut self.readers)
             .await
             .is_err()
@@ -398,13 +608,19 @@ impl GameProcess {
             self.readers.abort();
             self.buffer.close();
         }
+        self.end_group().await;
 
         #[cfg(unix)]
         let signal = std::os::unix::process::ExitStatusExt::signal(&status);
         #[cfg(not(unix))]
         let signal = None;
 
-        let crash_report = find_crash_report(&self.game_dir, self.started_at);
+        let crash_report = {
+            let (dir, since) = (self.game_dir.clone(), self.started_at);
+            tokio::task::spawn_blocking(move || find_crash_report(&dir, since))
+                .await
+                .unwrap_or(None)
+        };
         let exit = GameExit {
             code: status.code(),
             signal,
@@ -427,13 +643,35 @@ impl GameProcess {
     }
 }
 
-/// The newest file in `<game_dir>/crash-reports/` written since `since`.
+impl Drop for GameProcess {
+    /// A game nobody waits for any more is not left running: its process group is killed.
+    /// (The group leader is not reaped until `wait`, so its id cannot have been reused.)
+    fn drop(&mut self) {
+        if self.group_ended {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            group::kill(pgid);
+        }
+        // `kill_on_drop` covers the game process itself (and Windows).
+    }
+}
+
+/// The newest crash report written since `since`: `<game_dir>/crash-reports/*` or a JVM
+/// fatal error log `<game_dir>/hs_err_pid*.log` (the JVM writes it to its working directory).
 fn find_crash_report(game_dir: &Path, since: SystemTime) -> Option<PathBuf> {
     // File times can be coarse; allow a little slack.
     let since = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
-    std::fs::read_dir(game_dir.join("crash-reports"))
-        .ok()?
-        .flatten()
+    let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let reports = entries(game_dir.join("crash-reports"));
+    let hs_err = entries(game_dir.to_path_buf()).filter(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("hs_err_pid") && name.ends_with(".log")
+    });
+    reports
+        .chain(hs_err)
         .filter_map(|e| {
             let meta = e.metadata().ok()?;
             let modified = meta.modified().ok()?;

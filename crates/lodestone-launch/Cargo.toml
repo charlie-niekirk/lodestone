@@ -23,6 +23,10 @@ tokio.workspace = true
 tracing.workspace = true
 zip.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Signalling the game's process group (safe wrappers; the workspace denies unsafe code).
+rustix = { version = "1.1.6", features = ["process"] }
+
 [dev-dependencies]
 insta.workspace = true
 pretty_assertions.workspace = true
