@@ -1,8 +1,8 @@
 # lodestone-ui
 
 The Lodestone desktop UI, built with GPUI Kit 0.12. **It never does I/O.** It renders an
-`AppModel` (see `src/model/`); PR-108 fills that model from `lodestone-core`. Until then
-`lodestone_ui::run()` shows 40 mock instances.
+`AppModel` (see `src/model/`) that `lodestone_ui::run_with_core(core)` fills from
+`lodestone-core`; `lodestone_ui::run()` still shows 40 mock instances (previews, tests).
 
 ```text
 src/
@@ -10,12 +10,16 @@ src/
 ├── app.rs        AppShell: title bar + icon rail + routed content, keyboard shortcuts
 ├── routes.rs     Route + ROUTES   ← registry 1: sidebar pages
 ├── sidebar.rs    IconRail (renders ROUTES)
-├── title_bar.rs  custom title bar (search + downloads placeholders)
+├── title_bar.rs  custom title bar (search placeholder, downloads popover)
 ├── theme.rs      Lodestone light/dark themes, preference → active theme
 ├── assets.rs     icon asset source (add extra Lucide icons here)
 ├── model/        AppModel, LibraryItem, mock data — no I/O
+│   ├── live.rs       the core bridge: event pump, play/stop, jobs, notices
+│   └── logs.rs       LogStore: per-instance 50k-line ring buffers
 └── views/
     ├── library/      virtualised grouped grid
+    ├── new_instance/ the New Instance dialog
+    ├── downloads.rs  the downloads popover (running + recent jobs, Cancel)
     ├── instance/     tabbed detail         ← registry 2: INSTANCE_TABS
     ├── settings/     settings pages        ← registry 3: SETTINGS_SECTIONS
     ├── browse/       placeholder
@@ -119,6 +123,22 @@ pub static SETTINGS_SECTIONS: &[SettingsSection] = &[
 Fields read and write `AppModel` through the captured `Entity<AppModel>`
 (`SettingField::switch(|cx| model.read(cx)…, |value, cx| model.update(cx, …))`).
 
+## Talking to the core
+
+`AppModel::with_core(core)` holds a `lodestone_core::Core`; the shell calls `model.connect(cx)`
+once, which subscribes to `core.subscribe()` and loads the library. The pump task drains every
+event that is ready (up to 4096), applies them in **one** model update, then waits a frame
+(16 ms), so progress and log floods cost at most ~60 updates a second. Feature code:
+
+* **Calls** — `core.<feature>().<call>()` returns a `CoreTask<T>`; await it inside
+  `cx.spawn(async move |this, cx| …)` and store the `Task` (dropping it cancels the call).
+* **Events** — handle new `CoreEvent` variants in `AppModel::apply_events` (`model/live.rs`);
+  keep a `_ => {}` arm, the enum is `#[non_exhaustive]`.
+* **Errors** — `model.notify_error(title, &error, cx)` emits a `Notice`; the shell shows it as a
+  notification with the error kind.
+* **Logs** — `model.log_store(cx)` is a separate entity, so streaming lines only re-render the
+  Logs tab, not the shell.
+
 ## Conventions
 
 * The model is the only thing views share. Mutate it through `AppModel` methods (they notify);
@@ -134,6 +154,6 @@ Fields read and write `AppModel` through the captured `Entity<AppModel>`
 ## Preview
 
 ```sh
-cargo run -p lodestone                                       # mock data, follows the OS theme
+cargo run -p lodestone                                       # real core (set LODESTONE_DATA_DIR to a temp dir)
 cargo run -p lodestone-ui --example preview -- --theme light --route settings
 ```
