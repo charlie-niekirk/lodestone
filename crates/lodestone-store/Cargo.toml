@@ -10,6 +10,17 @@ publish.workspace = true
 
 [dependencies]
 lodestone-types.workspace = true
+directories.workspace = true
+hex.workspace = true
+reflink-copy.workspace = true
+rusqlite.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
