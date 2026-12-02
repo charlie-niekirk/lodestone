@@ -1,0 +1,36 @@
+---
+source: crates/lodestone-meta/tests/eras.rs
+expression: g.game
+---
+[
+  "--username",
+  "Steve",
+  "--version",
+  "VERSION",
+  "--gameDir",
+  "/game",
+  "--assetsDir",
+  "/data/assets",
+  "--assetIndex",
+  "INDEX",
+  "--uuid",
+  "00000000000000000000000000000000",
+  "--accessToken",
+  "TOKEN",
+  "--clientId",
+  "CLIENTID",
+  "--xuid",
+  "XUID",
+  "--userType",
+  "msa",
+  "--versionType",
+  "release",
+  "--width",
+  "854",
+  "--height",
+  "480",
+  "--quickPlayPath",
+  "/game/quickPlay/log.json",
+  "--quickPlayMultiplayer",
+  "example.org:25565"
+]
