@@ -66,13 +66,17 @@ async fn gone(pid: i32) -> bool {
 }
 
 /// A game behind a wrapper that forks it (no `exec`), so the game is the wrapper's child.
-/// Returns the game's pid once it has started.
-async fn forked_game(dir: &Path, game_body: &str) -> (lodestone_launch::GameProcess, i32) {
+/// `setup` runs before the game reports `started`; returns the game's pid once it has.
+async fn forked_game(
+    dir: &Path,
+    setup: &str,
+    game_body: &str,
+) -> (lodestone_launch::GameProcess, i32) {
     let pid_file = dir.join("game.pid");
     let java = write_script(
         &dir.join("fake-java"),
         &format!(
-            "echo $$ > '{}'\necho started\n{game_body}",
+            "{setup}echo $$ > '{}'\necho started\n{game_body}",
             pid_file.display()
         ),
     );
@@ -295,7 +299,7 @@ async fn wrapper_command_runs_the_game() {
 #[tokio::test]
 async fn kill_stops_a_game_forked_by_its_wrapper() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut game, pid) = forked_game(tmp.path(), "exec sleep 60\n").await;
+    let (mut game, pid) = forked_game(tmp.path(), "", "exec sleep 60\n").await;
     game.kill().unwrap();
     let exit = tokio::time::timeout(Duration::from_secs(10), game.wait())
         .await
@@ -308,15 +312,29 @@ async fn kill_stops_a_game_forked_by_its_wrapper() {
 #[tokio::test]
 async fn kill_escalates_to_sigkill_when_sigterm_is_ignored() {
     let tmp = tempfile::tempdir().unwrap();
-    let (mut game, pid) =
-        forked_game(tmp.path(), "trap '' TERM\nwhile :; do sleep 0.1; done\n").await;
+    // The trap is in place before the game says it started (an ignored signal stays ignored
+    // in the `sleep` children too).
+    let (mut game, pid) = forked_game(
+        tmp.path(),
+        "trap '' TERM\n",
+        "while :; do sleep 0.1; done\n",
+    )
+    .await;
     let asked = std::time::Instant::now();
     game.kill().unwrap();
+    let waiter = tokio::spawn(game.wait());
+    // Halfway through the grace period SIGTERM has been ignored and SIGKILL not yet sent.
+    tokio::time::sleep(lodestone_launch::KILL_GRACE / 2).await;
+    assert!(
+        pid_alive(pid),
+        "the game should survive SIGTERM until the grace period ends"
+    );
     let exit = tokio::time::timeout(
         lodestone_launch::KILL_GRACE + Duration::from_secs(10),
-        game.wait(),
+        waiter,
     )
     .await
+    .unwrap()
     .unwrap()
     .unwrap();
     assert!(exit.killed);
@@ -328,7 +346,7 @@ async fn kill_escalates_to_sigkill_when_sigterm_is_ignored() {
 #[tokio::test]
 async fn dropping_a_running_game_stops_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let (game, pid) = forked_game(tmp.path(), "exec sleep 60\n").await;
+    let (game, pid) = forked_game(tmp.path(), "", "exec sleep 60\n").await;
     drop(game);
     assert!(
         gone(pid).await,
