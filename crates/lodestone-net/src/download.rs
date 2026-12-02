@@ -1,8 +1,8 @@
 //! Concurrent, verified file downloads.
 
-use crate::client::{HttpClient, network_error};
+use crate::client::{Failure, HttpClient, network_failure};
 use futures::stream::{FuturesUnordered, StreamExt};
-use lodestone_store::{MultiHasher, hash_file, verify_hashes};
+use lodestone_store::{MultiHasher, hash_file, unique_suffix, verify_hashes};
 use lodestone_types::{Error, HashAlgo, Hashes, ProgressSink, Result};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -60,7 +60,8 @@ pub struct DownloadReport {
 }
 
 const MAX_BACKOFF: Duration = Duration::from_secs(8);
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(50); // ≤ 20 events/s
+/// One tick emits two events (`Bytes` + `Items`), so 100 ms keeps us at ≤ 20 events/s.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Inner {
     client: HttpClient,
@@ -100,10 +101,10 @@ struct Tracker<'a> {
 
 impl<'a> Tracker<'a> {
     fn new(sink: &'a ProgressSink, items: &[Download]) -> Self {
+        // Unknown if any size is unknown (or the sum overflows).
         let total_bytes = items
             .iter()
-            .map(|i| i.size)
-            .sum::<Option<u64>>()
+            .try_fold(0u64, |acc, i| acc.checked_add(i.size?))
             .filter(|_| !items.is_empty());
         Self {
             sink,
@@ -116,8 +117,10 @@ impl<'a> Tracker<'a> {
         }
     }
 
-    /// Emit current totals, at most every [`PROGRESS_INTERVAL`] unless `force`.
-    /// Values are read under the lock so emitted events are monotonic.
+    /// Emit current totals as one tick (`Bytes` then `Items`), at most every
+    /// [`PROGRESS_INTERVAL`] unless `force` (used only for the first and last tick).
+    /// Values are read under the lock so emitted events are monotonic, and `done`
+    /// never exceeds `total` (retries or a misreported size cannot overshoot).
     fn emit(&self, force: bool) {
         let mut last = self
             .last_emit
@@ -127,10 +130,13 @@ impl<'a> Tracker<'a> {
             return;
         }
         *last = Some(Instant::now());
-        self.sink
-            .bytes(self.bytes.load(Ordering::Relaxed), self.total_bytes);
-        self.sink
-            .items(self.items.load(Ordering::Relaxed), self.total_items);
+        let mut bytes = self.bytes.load(Ordering::Relaxed);
+        if let Some(total) = self.total_bytes {
+            bytes = bytes.min(total);
+        }
+        let items = self.items.load(Ordering::Relaxed).min(self.total_items);
+        self.sink.bytes(bytes, self.total_bytes);
+        self.sink.items(items, self.total_items);
     }
 
     fn add_bytes(&self, n: u64) {
@@ -144,10 +150,31 @@ impl<'a> Tracker<'a> {
     }
 }
 
+/// Unique per attempt, so concurrent downloads of the same `dest` (two jobs, UI + CLI,
+/// two processes) never share or delete each other's partial file; only the final
+/// rename is shared, and it replaces `dest` with identical verified content.
 fn part_path(dest: &Path) -> PathBuf {
     let mut name: OsString = dest.file_name().map(OsString::from).unwrap_or_default();
-    name.push(".part");
+    name.push(format!(".part-{}", unique_suffix()));
     dest.with_file_name(name)
+}
+
+/// Removes the partial file when dropped, including when the download future is
+/// dropped (cancellation), unless the file was renamed into place.
+struct PartGuard(Option<PathBuf>);
+
+impl PartGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn algos_for(hashes: &Hashes) -> Vec<HashAlgo> {
@@ -208,16 +235,20 @@ impl DownloadManager {
     ///
     /// * Files already at `dest` with matching hashes (or, with no hashes, the
     ///   expected size) are skipped.
-    /// * Data goes to `<dest>.part`, every hash is verified, then it is renamed.
+    /// * Data goes to a unique `<dest>.part-*` file, every hash is verified, then it is renamed.
     /// * Transient failures (network, 5xx/429, hash mismatch) are retried with
     ///   exponential backoff and jitter; anything else fails immediately.
     /// * Emits `Bytes` (aggregate) and `Items` events, at most ~20 per second, plus
-    ///   a final pair when everything is done. It does **not** emit `Stage`: the
+    ///   a final pair when everything is done (first and last ticks are not throttled).
+    ///   It does **not** emit `Stage`: the
     ///   caller names the phase.
     /// * The first failure aborts the rest; dropping the returned future cancels all
-    ///   in-flight downloads. Either way only `.part` files can be left behind.
+    ///   in-flight downloads. Either way their partial files are removed; `dest` is only
+    ///   ever replaced by a fully verified file.
     ///
-    /// Items sharing a `dest` are fetched once (the first wins).
+    /// Items sharing a `dest` are fetched once (the first wins). Separate calls (or
+    /// processes) that target the same `dest` concurrently are safe: each writes its own
+    /// unique partial file and the verified results replace each other atomically.
     pub async fn download_all(
         &self,
         items: Vec<Download>,
@@ -291,13 +322,13 @@ impl DownloadManager {
         loop {
             match self.attempt(&item, tracker, &mut counted).await {
                 Ok(()) => return Ok(Outcome::Downloaded),
-                Err(e) if e.is_transient() && attempt < self.inner.limits.retries => {
+                Err(f) if f.retry && attempt < self.inner.limits.retries => {
                     let delay = self.backoff(attempt);
-                    tracing::warn!(url = %item.url, attempt = attempt + 1, ?delay, "download failed, retrying: {e}");
+                    tracing::warn!(url = %item.url, attempt = attempt + 1, ?delay, "download failed, retrying: {}", f.error);
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                 }
-                Err(e) => return Err(e),
+                Err(f) => return Err(f.error),
             }
         }
     }
@@ -308,49 +339,37 @@ impl DownloadManager {
         exp.min(MAX_BACKOFF).mul_f64(0.5 + 0.5 * random_fraction())
     }
 
-    /// One try: fetch to `.part`, verify, rename. Removes the `.part` on failure
-    /// (but not if the future is dropped).
+    /// One try: fetch to a unique `.part-*` file, verify, fsync, rename. The partial
+    /// file is removed on failure and on cancellation.
     async fn attempt(
         &self,
         item: &Download,
         tracker: &Tracker<'_>,
         counted: &mut u64,
-    ) -> Result<()> {
-        let part = part_path(&item.dest);
-        let result = self.fetch_to_part(item, &part, tracker, counted).await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(&part).await;
-        }
-        result
-    }
-
-    async fn fetch_to_part(
-        &self,
-        item: &Download,
-        part: &Path,
-        tracker: &Tracker<'_>,
-        counted: &mut u64,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Failure> {
         if let Some(parent) = item.dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| Error::io(parent, e))?;
         }
         let mut resp = self.inner.client.get_stream(&item.url).await?;
-        let mut file = tokio::fs::File::create(part)
+        let part = part_path(&item.dest);
+        // Declared before the file so the handle closes first when unwinding (Windows).
+        let mut guard = PartGuard(Some(part.clone()));
+        let mut file = tokio::fs::File::create(&part)
             .await
-            .map_err(|e| Error::io(part, e))?;
+            .map_err(|e| Error::io(&part, e))?;
         let mut hasher = MultiHasher::for_expected(&item.hashes, &[]);
         let mut received = 0u64;
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| network_error(&item.url, e))?
+            .map_err(|e| network_failure(&item.url, e))?
         {
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
-                .map_err(|e| Error::io(part, e))?;
+                .map_err(|e| Error::io(&part, e))?;
             let len = chunk.len() as u64;
             received += len;
             tracker.network_bytes.fetch_add(len, Ordering::Relaxed);
@@ -359,7 +378,9 @@ impl DownloadManager {
                 *counted = received;
             }
         }
-        file.flush().await.map_err(|e| Error::io(part, e))?;
+        file.flush().await.map_err(|e| Error::io(&part, e))?;
+        // Durable before it becomes visible under its final name.
+        file.sync_all().await.map_err(|e| Error::io(&part, e))?;
         drop(file);
 
         let what = item.dest.display().to_string();
@@ -368,12 +389,14 @@ impl DownloadManager {
                 what: format!("{what} (size)"),
                 expected: expected.to_string(),
                 actual: received.to_string(),
-            });
+            }
+            .into());
         }
         verify_hashes(&what, &item.hashes, &hasher.finalize())?;
-        tokio::fs::rename(part, &item.dest)
+        tokio::fs::rename(&part, &item.dest)
             .await
             .map_err(|e| Error::io(&item.dest, e))?;
+        guard.disarm();
         Ok(())
     }
 }

@@ -4,10 +4,14 @@
 //! immutable once inserted; instances get copies (or reflinks) of them.
 
 use crate::atomic::{create_sibling_temp, sync_dir};
-use crate::hash::{MultiHasher, verify_hashes};
+use crate::hash::{MultiHasher, hash_file, verify_hashes};
 use lodestone_types::{Error, HashAlgo, Hashes, Result};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Leftover `.incoming` temp files (from a crash mid-insert) older than this are removed.
+const STALE_INCOMING: Duration = Duration::from_secs(60 * 60);
 
 /// How [`ContentStore::materialize`] produced the destination file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +42,29 @@ fn is_sha512_hex(s: &str) -> bool {
 }
 
 impl ContentStore {
+    /// Does not touch the disk except for removing stale temp files left by a
+    /// crashed insert (older than an hour).
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        let store = Self { root };
+        store.clean_incoming(STALE_INCOMING);
+        store
+    }
+
+    fn clean_incoming(&self, max_age: Duration) {
+        let Ok(entries) = std::fs::read_dir(self.root.join(".incoming")) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age >= max_age);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -77,6 +102,22 @@ impl ContentStore {
             && self.contains(want)
         {
             let path = self.path_for(want);
+            // The object is canonical for this sha512, but the caller's other hashes
+            // must still agree with it (a conflicting sha1 means a bad index).
+            let mut others = expected.clone();
+            others.sha512 = None;
+            others.murmur2 = None;
+            let mut algos = Vec::new();
+            if others.sha1.is_some() {
+                algos.push(HashAlgo::Sha1);
+            }
+            if others.sha256.is_some() {
+                algos.push(HashAlgo::Sha256);
+            }
+            if !algos.is_empty() {
+                let actual = hash_file(&path, &algos)?;
+                verify_hashes(&path.display().to_string(), &others, &actual)?;
+            }
             let size = std::fs::metadata(&path)
                 .map_err(|e| Error::io(&path, e))?
                 .len();
@@ -156,10 +197,20 @@ impl ContentStore {
                 return Err(Error::io(&tmp, e));
             }
         };
+        // Durable before it appears under its final name, like `atomic_write`.
+        let synced = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.sync_all());
+        if let Err(e) = synced {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::io(&tmp, e));
+        }
         if let Err(e) = std::fs::rename(&tmp, dest) {
             let _ = std::fs::remove_file(&tmp);
             return Err(Error::io(dest, e));
         }
+        sync_dir(parent);
         Ok(method)
     }
 }
@@ -244,6 +295,45 @@ mod tests {
         // The store copy is independent of the materialized file.
         std::fs::write(&dest, b"changed").unwrap();
         assert_eq!(std::fs::read(store.path_for(&sha512)).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn existing_object_still_checks_other_hashes() {
+        let (_tmp, store, src, h) = setup(b"jar bytes");
+        store.insert_file(&src, &h).unwrap();
+        // Same sha512, but a sha1 that does not belong to this content.
+        let conflicting = Hashes {
+            sha1: Some("0".repeat(40)),
+            sha512: h.sha512.clone(),
+            ..Default::default()
+        };
+        let err = store.insert_file(&src, &conflicting).unwrap_err();
+        assert!(matches!(err, Error::HashMismatch { .. }), "{err:?}");
+        // Agreeing hashes (and sha512 alone) are fine.
+        assert!(!store.insert_file(&src, &h).unwrap().inserted);
+        let only512 = Hashes::sha512(h.sha512.clone().unwrap());
+        assert!(!store.insert_file(&src, &only512).unwrap().inserted);
+    }
+
+    #[test]
+    fn stale_incoming_files_are_cleaned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let incoming = tmp.path().join("store/.incoming");
+        std::fs::create_dir_all(&incoming).unwrap();
+        let old = incoming.join("old");
+        let fresh = incoming.join("fresh");
+        std::fs::write(&old, b"x").unwrap();
+        std::fs::write(&fresh, b"x").unwrap();
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        let _store = ContentStore::new(tmp.path().join("store"));
+        assert!(!old.exists());
+        assert!(fresh.exists());
     }
 
     #[test]

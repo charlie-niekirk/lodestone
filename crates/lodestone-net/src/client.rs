@@ -14,9 +14,43 @@ pub struct HttpClient {
     client: reqwest::Client,
 }
 
+/// An error plus whether retrying the same request could plausibly help.
+///
+/// `lodestone_types::Error::is_transient` treats every status-less network error as
+/// transient; downloads need the finer split (TLS, redirect and builder errors are
+/// permanent), so the decision is carried alongside the error here.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub error: Error,
+    pub retry: bool,
+}
+
+impl From<Error> for Failure {
+    /// Only integrity failures (hash or size mismatch) are worth retrying among
+    /// non-network errors; I/O and parse errors will fail the same way again.
+    fn from(error: Error) -> Self {
+        let retry = matches!(error, Error::HashMismatch { .. });
+        Self { error, retry }
+    }
+}
+
+/// TLS handshake/certificate problems surface as connect errors; they are permanent.
+fn looks_like_tls_failure(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    [
+        "certificate",
+        "invalid peer",
+        "unknownissuer",
+        "handshake",
+        "tls",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+}
+
 /// Convert a transport error, including its cause chain, without leaking
 /// the URL twice.
-pub(crate) fn network_error(url: &str, err: reqwest::Error) -> Error {
+pub(crate) fn network_failure(url: &str, err: reqwest::Error) -> Failure {
     let err = err.without_url();
     let status = err.status().map(|s| s.as_u16());
     let mut message = err.to_string();
@@ -26,18 +60,37 @@ pub(crate) fn network_error(url: &str, err: reqwest::Error) -> Error {
         message.push_str(&s.to_string());
         source = s.source();
     }
-    Error::Network {
-        url: url.to_owned(),
-        status,
-        message,
+    let retry = match status {
+        Some(code) => is_retryable_status(code),
+        None => {
+            (err.is_connect() || err.is_timeout() || err.is_body() || err.is_decode())
+                && !err.is_builder()
+                && !err.is_redirect()
+                && !looks_like_tls_failure(&message)
+        }
+    };
+    Failure {
+        error: Error::Network {
+            url: url.to_owned(),
+            status,
+            message,
+        },
+        retry,
     }
 }
 
-pub(crate) fn status_error(url: &str, status: reqwest::StatusCode) -> Error {
-    Error::Network {
-        url: url.to_owned(),
-        status: Some(status.as_u16()),
-        message: format!("server answered {status}"),
+pub(crate) fn is_retryable_status(code: u16) -> bool {
+    code == 408 || code == 429 || (500..600).contains(&code)
+}
+
+pub(crate) fn status_failure(url: &str, status: reqwest::StatusCode) -> Failure {
+    Failure {
+        error: Error::Network {
+            url: url.to_owned(),
+            status: Some(status.as_u16()),
+            message: format!("server answered {status}"),
+        },
+        retry: is_retryable_status(status.as_u16()),
     }
 }
 
@@ -61,27 +114,39 @@ impl HttpClient {
         &self.client
     }
 
-    async fn get_ok(&self, url: &str, timeout: Option<Duration>) -> Result<reqwest::Response> {
+    async fn send(
+        &self,
+        url: &str,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<reqwest::Response, Failure> {
         let mut req = self.client.get(url);
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
-        let resp = req.send().await.map_err(|e| network_error(url, e))?;
+        let resp = req.send().await.map_err(|e| network_failure(url, e))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(status_error(url, status));
+            return Err(status_failure(url, status));
         }
         Ok(resp)
     }
 
     /// Start a GET and return the response if the status is 2xx (used by downloads).
-    pub(crate) async fn get_stream(&self, url: &str) -> Result<reqwest::Response> {
-        self.get_ok(url, None).await
+    pub(crate) async fn get_stream(
+        &self,
+        url: &str,
+    ) -> std::result::Result<reqwest::Response, Failure> {
+        self.send(url, None).await
     }
 
     pub async fn get_bytes(&self, url: &str) -> Result<Bytes> {
-        let resp = self.get_ok(url, Some(SMALL_REQUEST_TIMEOUT)).await?;
-        resp.bytes().await.map_err(|e| network_error(url, e))
+        let resp = self
+            .send(url, Some(SMALL_REQUEST_TIMEOUT))
+            .await
+            .map_err(|f| f.error)?;
+        resp.bytes()
+            .await
+            .map_err(|e| network_failure(url, e).error)
     }
 
     pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -152,5 +217,16 @@ mod tests {
         let err = c.get_bytes("http://127.0.0.1:1/").await.unwrap_err();
         assert!(matches!(err, Error::Network { status: None, .. }));
         assert!(err.is_transient());
+    }
+
+    #[test]
+    fn builder_errors_are_not_retryable() {
+        let err = reqwest::Client::new().get("not a url").build().unwrap_err();
+        let f = network_failure("not a url", err);
+        assert!(!f.retry);
+        assert!(!looks_like_tls_failure("connection refused"));
+        assert!(looks_like_tls_failure(
+            "invalid peer certificate: UnknownIssuer"
+        ));
     }
 }

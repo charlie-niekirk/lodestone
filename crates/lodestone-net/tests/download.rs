@@ -4,10 +4,13 @@
 use lodestone_net::{Download, DownloadLimits, DownloadManager, HttpClient};
 use lodestone_store::hash_file;
 use lodestone_types::{Error, HashAlgo, Hashes, JobId, ProgressEvent, ProgressKind, ProgressSink};
+use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -59,7 +62,7 @@ fn leftover_parts(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".part"))
+        .filter(|n| n.contains(".part"))
         .collect()
 }
 
@@ -227,118 +230,6 @@ async fn not_found_fails_immediately_and_cancels_the_rest() {
     assert!(!tmp.path().join("missing").exists());
 }
 
-/// Records arrival times; each response is delayed so in-flight windows are known.
-struct Recorder {
-    arrivals: Arc<Mutex<Vec<Instant>>>,
-    delay: Duration,
-}
-
-impl Respond for Recorder {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
-        self.arrivals.lock().unwrap().push(Instant::now());
-        ResponseTemplate::new(200)
-            .set_body_bytes(BODY)
-            .set_delay(self.delay)
-    }
-}
-
-/// Largest number of requests that arrived within `window` of each other.
-fn max_overlap(arrivals: &[Instant], window: Duration) -> usize {
-    arrivals
-        .iter()
-        .map(|t| {
-            arrivals
-                .iter()
-                .filter(|o| **o >= *t && o.duration_since(*t) < window)
-                .count()
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-async fn run_concurrency(per_host: usize) -> usize {
-    const DELAY: Duration = Duration::from_millis(300);
-    let server = MockServer::start().await;
-    let arrivals = Arc::new(Mutex::new(Vec::new()));
-    Mock::given(method("GET"))
-        .respond_with(Recorder {
-            arrivals: arrivals.clone(),
-            delay: DELAY,
-        })
-        .mount(&server)
-        .await;
-    let tmp = tempfile::tempdir().unwrap();
-    let items = (0..8)
-        .map(|i| {
-            item(
-                &server,
-                &format!("/f{i}"),
-                &tmp.path().join(format!("f{i}")),
-                BODY,
-            )
-        })
-        .collect();
-    let limits = DownloadLimits {
-        total: 16,
-        per_host,
-        ..fast(0)
-    };
-    let report = manager(limits)
-        .download_all(items, &ProgressSink::noop())
-        .await
-        .unwrap();
-    assert_eq!(report.downloaded, 8);
-    let arrivals = arrivals.lock().unwrap().clone();
-    assert_eq!(arrivals.len(), 8);
-    // Every response lasts >= DELAY, so requests arriving within DELAY of each
-    // other were in flight at the same moment. Use a margin under DELAY.
-    max_overlap(&arrivals, DELAY - Duration::from_millis(50))
-}
-
-#[tokio::test]
-async fn per_host_limit_is_respected() {
-    assert!(run_concurrency(2).await <= 2);
-    // Control: without the limit the same workload does overlap more, so the
-    // assertion above is not vacuous.
-    assert!(run_concurrency(8).await > 2);
-}
-
-#[tokio::test]
-async fn total_limit_is_respected() {
-    const DELAY: Duration = Duration::from_millis(300);
-    let server = MockServer::start().await;
-    let arrivals = Arc::new(Mutex::new(Vec::new()));
-    Mock::given(method("GET"))
-        .respond_with(Recorder {
-            arrivals: arrivals.clone(),
-            delay: DELAY,
-        })
-        .mount(&server)
-        .await;
-    let tmp = tempfile::tempdir().unwrap();
-    let items = (0..6)
-        .map(|i| {
-            item(
-                &server,
-                &format!("/f{i}"),
-                &tmp.path().join(format!("f{i}")),
-                BODY,
-            )
-        })
-        .collect();
-    let limits = DownloadLimits {
-        total: 3,
-        per_host: 6,
-        ..fast(0)
-    };
-    manager(limits)
-        .download_all(items, &ProgressSink::noop())
-        .await
-        .unwrap();
-    let arrivals = arrivals.lock().unwrap().clone();
-    assert!(max_overlap(&arrivals, DELAY - Duration::from_millis(50)) <= 3);
-}
-
 #[tokio::test]
 async fn progress_is_monotonic_and_complete() {
     let server = MockServer::start().await;
@@ -491,4 +382,350 @@ async fn invalid_urls_and_duplicate_destinations() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Parse { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Raw TCP server: exact control over what is sent and when, and accurate
+// in-flight counting (wiremock can only delay the whole response).
+// ---------------------------------------------------------------------------
+
+async fn read_request_path(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let line = String::from_utf8_lossy(&buf).lines().next()?.to_owned();
+    line.split_whitespace().nth(1).map(str::to_owned)
+}
+
+/// Serves each connection with `handler(path, stream)` (one request per connection).
+async fn raw_server<H, Fut>(handler: H) -> String
+where
+    H: Fn(String, TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                if let Some(path) = read_request_path(&mut stream).await {
+                    handler(path, stream).await;
+                }
+            });
+        }
+    });
+    base
+}
+
+async fn send_head(stream: &mut TcpStream, content_length: usize) {
+    let head =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await.unwrap();
+}
+
+async fn send_full(stream: &mut TcpStream, body: &[u8]) {
+    send_head(stream, body.len()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.shutdown().await;
+}
+
+#[derive(Default)]
+struct Gauge {
+    current: AtomicUsize,
+    max: AtomicUsize,
+}
+
+/// Server that holds every request for `delay` while counting requests in flight.
+async fn gauge_server(delay: Duration) -> (String, Arc<Gauge>) {
+    let gauge = Arc::new(Gauge::default());
+    let g = gauge.clone();
+    let base = raw_server(move |_path, mut stream| {
+        let g = g.clone();
+        async move {
+            let now = g.current.fetch_add(1, Ordering::SeqCst) + 1;
+            g.max.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+            // Decrement before replying so the count can only under-report.
+            g.current.fetch_sub(1, Ordering::SeqCst);
+            send_full(&mut stream, BODY).await;
+        }
+    })
+    .await;
+    (base, gauge)
+}
+
+fn raw_items(base: &str, dir: &Path, n: usize) -> Vec<Download> {
+    (0..n)
+        .map(|i| Download {
+            url: format!("{base}/f{i}"),
+            dest: dir.join(format!("{}-f{i}", base.rsplit(':').next().unwrap())),
+            hashes: sha1_of(BODY),
+            size: Some(BODY.len() as u64),
+        })
+        .collect()
+}
+
+async fn max_in_flight(limits: DownloadLimits) -> usize {
+    let (base, gauge) = gauge_server(Duration::from_millis(200)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let report = manager(limits)
+        .download_all(raw_items(&base, tmp.path(), 8), &ProgressSink::noop())
+        .await
+        .unwrap();
+    assert_eq!(report.downloaded, 8);
+    gauge.max.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn per_host_limit_is_respected() {
+    let limits = DownloadLimits {
+        total: 16,
+        per_host: 2,
+        ..fast(0)
+    };
+    // The limit is reached (concurrency is real) and never exceeded.
+    assert_eq!(max_in_flight(limits).await, 2);
+    // Control: without the per-host limit the same workload goes wider.
+    let wide = DownloadLimits {
+        per_host: 8,
+        ..limits
+    };
+    assert!(max_in_flight(wide).await > 2);
+}
+
+#[tokio::test]
+async fn total_limit_is_respected() {
+    let limits = DownloadLimits {
+        total: 3,
+        per_host: 8,
+        ..fast(0)
+    };
+    assert_eq!(max_in_flight(limits).await, 3);
+}
+
+#[tokio::test]
+async fn per_host_limit_does_not_throttle_other_hosts() {
+    let (slow, slow_gauge) = gauge_server(Duration::from_millis(400)).await;
+    let (quick, quick_gauge) = gauge_server(Duration::ZERO).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = manager(DownloadLimits {
+        total: 16,
+        per_host: 1,
+        ..fast(0)
+    });
+    let sink = ProgressSink::noop();
+    // Host `slow` needs 2 x 400 ms serially; host `quick` must not wait for it.
+    let slow_fut = mgr.download_all(raw_items(&slow, tmp.path(), 2), &sink);
+    let quick_fut = async {
+        let start = Instant::now();
+        mgr.download_all(raw_items(&quick, tmp.path(), 3), &sink)
+            .await
+            .unwrap();
+        start.elapsed()
+    };
+    let (slow_res, quick_elapsed) = tokio::join!(slow_fut, quick_fut);
+    slow_res.unwrap();
+    assert!(
+        quick_elapsed < Duration::from_millis(300),
+        "quick host waited {quick_elapsed:?}"
+    );
+    assert_eq!(slow_gauge.max.load(Ordering::SeqCst), 1);
+    assert_eq!(quick_gauge.max.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_downloads_of_the_same_dest_do_not_corrupt_each_other() {
+    // Each response is split in two with a pause, so both writers are mid-file together.
+    let body: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+    let served = body.clone();
+    let base = raw_server(move |_path, mut stream| {
+        let body = served.clone();
+        async move {
+            send_head(&mut stream, body.len()).await;
+            let half = body.len() / 2;
+            stream.write_all(&body[..half]).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = stream.write_all(&body[half..]).await;
+            let _ = stream.shutdown().await;
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("shared/lib.jar");
+    let make = || Download {
+        url: format!("{base}/lib.jar"),
+        dest: dest.clone(),
+        hashes: sha1_of(&body),
+        size: Some(body.len() as u64),
+    };
+    let (m1, m2) = (manager(fast(0)), manager(fast(0)));
+    let sink = ProgressSink::noop();
+    let (a, b, c) = tokio::join!(
+        m1.download_all(vec![make()], &sink),
+        m1.download_all(vec![make()], &sink),
+        m2.download_all(vec![make()], &sink),
+    );
+    a.unwrap();
+    b.unwrap();
+    c.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert!(leftover_parts(dest.parent().unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn dropping_mid_body_removes_the_partial_file() {
+    // Headers and the first 10 of 100 bytes arrive, then the server stalls.
+    let base = raw_server(|_path, mut stream| async move {
+        send_head(&mut stream, 100).await;
+        stream.write_all(&[7u8; 10]).await.unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("stall.bin");
+    let mgr = manager(fast(0));
+    let sink = ProgressSink::noop();
+    let fut = mgr.download_one(
+        Download {
+            url: format!("{base}/stall"),
+            dest: dest.clone(),
+            hashes: Hashes::default(),
+            size: Some(100),
+        },
+        &sink,
+    );
+    let mut fut = Box::pin(fut); // owned, so `drop(fut)` really drops the future
+    tokio::select! {
+        r = &mut fut => panic!("finished unexpectedly: {r:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+    }
+    // Mid-download: the partial file exists but the final one does not.
+    assert_eq!(leftover_parts(tmp.path()).len(), 1, "no partial file yet");
+    assert!(!dest.exists());
+    drop(fut);
+    // Cancelled: the partial file is cleaned up and nothing was published.
+    assert!(leftover_parts(tmp.path()).is_empty());
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn size_mismatch_is_retried_then_reported() {
+    let server = MockServer::start().await;
+    Mock::given(path("/short"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(&BODY[..4]))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("short.bin");
+    let dl = Download {
+        url: format!("{}/short", server.uri()),
+        dest: dest.clone(),
+        hashes: Hashes::default(), // size is the only check
+        size: Some(BODY.len() as u64),
+    };
+    let err = manager(fast(2))
+        .download_one(dl, &ProgressSink::noop())
+        .await
+        .unwrap_err();
+    match err {
+        Error::HashMismatch { what, .. } => assert!(what.contains("(size)"), "{what}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!dest.exists());
+    assert!(leftover_parts(tmp.path()).is_empty());
+}
+
+#[tokio::test]
+async fn existing_file_is_skipped_by_size_when_there_are_no_hashes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY))
+        .expect(1) // only the wrong-size file is fetched
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let right = tmp.path().join("right");
+    let wrong = tmp.path().join("wrong");
+    std::fs::write(&right, b"0123456789abcde").unwrap(); // 15 bytes, content not checked
+    assert_eq!(right.metadata().unwrap().len(), BODY.len() as u64);
+    std::fs::write(&wrong, b"short").unwrap();
+    let mk = |route: &str, dest: &Path| Download {
+        url: format!("{}{route}", server.uri()),
+        dest: dest.to_path_buf(),
+        hashes: Hashes::default(),
+        size: Some(BODY.len() as u64),
+    };
+    let report = manager(fast(0))
+        .download_all(
+            vec![mk("/right", &right), mk("/wrong", &wrong)],
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((report.downloaded, report.skipped), (1, 1));
+    assert_eq!(std::fs::read(&wrong).unwrap(), BODY);
+}
+
+#[tokio::test]
+async fn too_many_requests_is_retried() {
+    let server = MockServer::start().await;
+    Mock::given(path("/limited"))
+        .respond_with(ResponseTemplate::new(429))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/limited"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("limited.bin");
+    manager(fast(3))
+        .download_one(
+            item(&server, "/limited", &dest, BODY),
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+}
+
+#[tokio::test]
+async fn progress_never_exceeds_totals_even_if_server_sends_extra() {
+    let server = MockServer::start().await;
+    Mock::given(path("/big"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"much longer than declared"[..]))
+        .mount(&server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (sink, events) = recording_sink();
+    let dl = Download {
+        url: format!("{}/big", server.uri()),
+        dest: tmp.path().join("big"),
+        hashes: Hashes::default(),
+        size: Some(5),
+    };
+    assert!(manager(fast(0)).download_one(dl, &sink).await.is_err());
+    for e in events.lock().unwrap().iter() {
+        if let ProgressKind::Bytes {
+            done,
+            total: Some(total),
+        } = e.kind
+        {
+            assert!(done <= total, "{done} > {total}");
+        }
+    }
 }

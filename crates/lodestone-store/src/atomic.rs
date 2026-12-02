@@ -75,7 +75,7 @@ pub(crate) fn sync_dir(dir: &Path) {
 }
 
 /// Write via a temp file in the same directory, fsync, then rename over `path`.
-/// Creates parent directories. On any failure the temp file is removed and
+/// Creates parent directories and keeps the permissions of a file it replaces. On any failure the temp file is removed and
 /// an existing `path` is left untouched.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_write_with(path, |f| f.write_all(bytes))
@@ -89,6 +89,12 @@ pub fn atomic_write_with(
 ) -> Result<()> {
     let (mut file, mut guard) = create_sibling_temp(path)?;
     let tmp = guard.path().to_path_buf();
+    // Replacing a file keeps its permissions (best effort), e.g. a 0600 config.
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+    {
+        let _ = file.set_permissions(meta.permissions());
+    }
     write(&mut file).map_err(|e| Error::io(&tmp, e))?;
     file.sync_all().map_err(|e| Error::io(&tmp, e))?;
     drop(file);
@@ -154,6 +160,19 @@ mod tests {
         assert!(atomic_write(&path, b"data").is_err());
         assert_eq!(entries(tmp.path()), vec!["target"]);
         assert!(path.join("keep").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("secret.toml");
+        atomic_write(&path, b"one").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&path, b"two").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]
