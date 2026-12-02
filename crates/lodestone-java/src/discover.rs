@@ -198,6 +198,7 @@ async fn java_home_listing() -> Vec<PathBuf> {
     Vec::new()
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_java_home_listing(text: &str) -> Vec<PathBuf> {
     text.lines()
         .filter_map(|line| {
