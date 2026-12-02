@@ -1,0 +1,8 @@
+{
+  "username": "00000000-0000-0000-0000-000000000000",
+  "roles": [],
+  "metadata": {},
+  "access_token": "eyJraWQiOiJmaXh0dXJlIiwiYWxnIjoiUlMyNTYifQ.eyJ4dWlkIjoiMjUzNTQwMDAwMDAwMDAwMSIsImFnZyI6IkFkdWx0Iiwic3ViIjoiMDAwMDAwMDAtMDAwMC0wMDAwLTAwMDAtMDAwMDAwMDAwMDAwIiwiYXV0aCI6IlhCT1giLCJucyI6ImRlZmF1bHQiLCJyb2xlcyI6W10sImlzcyI6ImF1dGhlbnRpY2F0aW9uIiwicGxhdGZvcm0iOiJVTktOT1dOIiwieXVpZCI6ImZpeHR1cmUiLCJuYmYiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDA4NjQwMCwiaWF0IjoxNzAwMDAwMDAwfQ.FIXTURE-SIGNATURE",
+  "expires_in": 86400,
+  "token_type": "Bearer"
+}

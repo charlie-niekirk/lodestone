@@ -10,6 +10,32 @@ publish.workspace = true
 
 [dependencies]
 lodestone-types.workspace = true
+lodestone-store.workspace = true
+lodestone-net.workspace = true
+keyring.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["net"] }
+toml.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+base64 = "0.22.1"
+getrandom = "0.3.4"
+md-5 = "0.10.6"
+
+# keyring v1 uses Secret Service on Linux with DH session encryption, which needs a
+# crypto backend selected (otherwise `secret-service` fails to compile).
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true
