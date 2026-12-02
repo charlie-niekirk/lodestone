@@ -10,6 +10,16 @@ publish.workspace = true
 
 [dependencies]
 lodestone-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tracing.workspace = true
+# Crate-local: `os.version` rules are Java regexes (`^10\\.`). Already in the lockfile.
+regex = { version = "1.13.2", default-features = false, features = ["std", "unicode-perl"] }
+
+[dev-dependencies]
+insta.workspace = true
+pretty_assertions.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,24 @@
+{
+  "objects": {
+    "icons/icon_128x128.png": {
+      "hash": "b62ca8ec10d07e6bf5ac8dae0c8c1d2e6a1e3356",
+      "size": 9101
+    },
+    "minecraft/lang/de_de.json": {
+      "hash": "3337f1a2e3a94b67af10db0a5ae2da2a8da0fde9",
+      "size": 625397
+    },
+    "minecraft/sounds.json": {
+      "hash": "7975165ad4a3c0cb3c05078b914eac0f2c3b5f5f",
+      "size": 635867
+    },
+    "pack.mcmeta": {
+      "hash": "144191232b81d0fb1c4f9a7206f7e3fc0d4a2b94",
+      "size": 19950
+    },
+    "minecraft/sounds/ambient/cave/cave1.ogg": {
+      "hash": "1058cf72714c48b154e7883cb9d7ec918e0816b3",
+      "size": 36376
+    }
+  }
+}
