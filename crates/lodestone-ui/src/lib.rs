@@ -1,41 +1,73 @@
 //! Lodestone desktop UI (GPUI Kit). Never performs I/O directly: all
 //! network, disk and process work goes through `lodestone-core`.
 //!
-//! Phase 0 hello-world window; PR 103 replaces it with the app shell.
+//! * [`run`] opens the app on mock data; [`run_with`] takes any [`AppModel`]
+//!   (tests, fixtures, and — in PR-108 — the real core).
+//! * Features register themselves in one of three registries; see `README.md`.
 
-use gpui_kit::component::button::*;
-use gpui_kit::*;
+pub mod app;
+pub mod assets;
+pub mod model;
+pub mod routes;
+pub mod sidebar;
+pub mod theme;
+pub mod title_bar;
+pub mod views;
 
-struct Hello;
+pub use app::AppShell;
+pub use model::AppModel;
 
-impl Render for Hello {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .child(div().text_xl().child(lodestone_types::PRODUCT_NAME))
-            .child(Button::new("hello").primary().label("Hello, GPUI Kit"))
+use gpui_kit::component::TitleBar;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowOptions, px, size,
+};
+
+/// Initialise GPUI Kit, the Lodestone theme and the keyboard shortcuts.
+/// Call once per `App` before opening a window (tests call it too).
+pub fn init(cx: &mut App) {
+    gpui_kit::init(cx);
+    theme::install(cx);
+    app::bind_keys(cx);
+}
+
+/// Window options for the main window: custom title bar, sensible minimum size.
+pub fn window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1180.), px(760.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(760.), px(520.))),
+        ..TitleBar::window_options()
     }
 }
 
-/// Open the main window and run the event loop until the app quits.
+/// Open the shell for `model` in a new window.
+pub fn open_window(
+    model: AppModel,
+    options: WindowOptions,
+    cx: &mut App,
+) -> gpui_kit::Result<(AnyWindowHandle, Entity<AppShell>)> {
+    let model = cx.new(|_| model);
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| AppShell::new(model, window, cx))
+    })
+}
+
+/// Run the app on mock data until the last window closes.
 pub fn run() {
-    gpui_kit::application().run(|cx| {
-        gpui_kit::init(cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(960.), px(640.)),
-                cx,
-            ))),
-            ..WindowOptions::default()
-        };
-        gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| Hello))
-            .expect("failed to open window");
-        cx.activate(true);
-    });
+    run_with(AppModel::mock());
+}
+
+/// Run the app on a given model.
+pub fn run_with(model: AppModel) {
+    gpui_kit::application()
+        .with_assets(assets::AppAssets)
+        .run(move |cx| {
+            init(cx);
+            let options = window_options(cx);
+            open_window(model, options, cx).expect("failed to open the main window");
+            cx.activate(true);
+        });
 }
