@@ -4636,7 +4636,19 @@ dependencies = [
 name = "lodestone-core"
 version = "0.0.1"
 dependencies = [
+ "futures",
+ "lodestone-auth",
+ "lodestone-instance",
+ "lodestone-java",
+ "lodestone-launch",
+ "lodestone-meta",
+ "lodestone-net",
+ "lodestone-store",
  "lodestone-types",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
