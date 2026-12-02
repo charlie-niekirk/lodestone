@@ -10,12 +10,15 @@ publish.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+lodestone-core.workspace = true
 lodestone-types.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+futures.workspace = true
+lodestone-core = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

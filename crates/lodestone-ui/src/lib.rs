@@ -1,8 +1,8 @@
 //! Lodestone desktop UI (GPUI Kit). Never performs I/O directly: all
 //! network, disk and process work goes through `lodestone-core`.
 //!
-//! * [`run`] opens the app on mock data; [`run_with`] takes any [`AppModel`]
-//!   (tests, fixtures, and — in PR-108 — the real core).
+//! * [`run_with_core`] opens the app on a running [`lodestone_core::Core`]; [`run`] shows mock
+//!   data; [`run_with`] takes any [`AppModel`] (tests, fixtures, previews).
 //! * Features register themselves in one of three registries; see `README.md`.
 
 pub mod app;
@@ -58,6 +58,11 @@ pub fn open_window(
 /// Run the app on mock data until the last window closes.
 pub fn run() {
     run_with(AppModel::mock());
+}
+
+/// Run the app on the real backend.
+pub fn run_with_core(core: lodestone_core::Core) {
+    run_with(AppModel::with_core(core));
 }
 
 /// Run the app on a given model.

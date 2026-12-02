@@ -162,7 +162,8 @@ impl JobRegistry {
     }
 
     fn emit(&self, job: JobId, kind: ProgressKind) {
-        self.bus.emit(CoreEvent::Progress(ProgressEvent { job, kind }));
+        self.bus
+            .emit(CoreEvent::Progress(ProgressEvent { job, kind }));
     }
 
     /// Register a running job and announce it.

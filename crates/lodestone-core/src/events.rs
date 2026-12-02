@@ -22,10 +22,7 @@ pub enum CoreEvent {
     /// Accounts were added, removed or switched.
     AccountsChanged,
     /// One line of a running game's output (the access token is already redacted).
-    Log {
-        instance: InstanceId,
-        line: LogLine,
-    },
+    Log { instance: InstanceId, line: LogLine },
     /// The game process started (its install job finishes right after).
     GameStarted { instance: InstanceId },
     /// The game process ended.

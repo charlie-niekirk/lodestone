@@ -53,6 +53,8 @@ pub use lodestone_launch::{GameExit, Level, LogLine, Stream, is_render_ready};
 pub use lodestone_meta::VersionType;
 pub use lodestone_store::DataDirs;
 pub use lodestone_types as types;
+/// Timestamps in [`LogLine::Event`].
+pub use time::OffsetDateTime;
 
 use lodestone_auth::AccountManager;
 use lodestone_net::HttpClient;
@@ -144,7 +146,7 @@ impl Core {
             accounts,
             runtime.handle().clone(),
         );
-        tracing::info!(data_dir = %services.dirs.root.display(), offline = config.offline, "core started");
+        tracing::debug!(data_dir = %services.dirs.root.display(), offline = config.offline, "core started");
         Ok(Core {
             inner: Arc::new(Inner {
                 runtime: Some(runtime),

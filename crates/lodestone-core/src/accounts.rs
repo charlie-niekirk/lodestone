@@ -81,7 +81,8 @@ impl AccountsApi {
 
     pub fn begin_device_code(&self) -> CoreTask<DeviceCodePrompt> {
         let m = self.manager();
-        self.services.task(async move { m.begin_device_code().await })
+        self.services
+            .task(async move { m.begin_device_code().await })
     }
 
     pub fn finish_device_code(&self, prompt: DeviceCodePrompt) -> CoreTask<Account> {

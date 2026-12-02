@@ -109,7 +109,12 @@ impl CoreServices {
     }
 
     /// Run `work` as a job (progress in the downloads popover, cancellable by id).
-    pub(crate) fn job<T, F, Fut>(&self, kind: JobKind, title: String, work: F) -> (JobId, CoreTask<T>)
+    pub(crate) fn job<T, F, Fut>(
+        &self,
+        kind: JobKind,
+        title: String,
+        work: F,
+    ) -> (JobId, CoreTask<T>)
     where
         T: Send + 'static,
         F: FnOnce(ProgressSink) -> Fut,

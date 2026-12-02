@@ -4586,15 +4586,9 @@ version = "0.0.1"
 dependencies = [
  "clap",
  "futures",
- "lodestone-auth",
- "lodestone-instance",
- "lodestone-launch",
- "lodestone-net",
- "lodestone-store",
- "lodestone-types",
+ "lodestone-core",
  "lodestone-ui",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -4790,7 +4784,9 @@ dependencies = [
 name = "lodestone-ui"
 version = "0.0.1"
 dependencies = [
+ "futures",
  "gpui-kit",
+ "lodestone-core",
  "lodestone-types",
  "serde_json",
  "tracing",

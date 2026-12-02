@@ -40,7 +40,9 @@ pub struct RunningGame {
 pub enum Activity {
     Idle,
     /// Play was pressed: installing/starting under this job.
-    Launching { job: JobId },
+    Launching {
+        job: JobId,
+    },
     Running(RunningGame),
     /// Being deleted.
     Busy,
@@ -560,7 +562,10 @@ mod tests {
         fake_game(&t, &id, "echo started\nexec sleep 60\n");
         until(&mut rx, |e| matches!(e, CoreEvent::Log { .. }));
 
-        assert!(matches!(t.core.launch().activity(&id), Activity::Running(_)));
+        assert!(matches!(
+            t.core.launch().activity(&id),
+            Activity::Running(_)
+        ));
         assert_eq!(t.core.launch().running().len(), 1);
         let err = t.core.launch().play(&id).unwrap_err();
         assert_eq!(err.kind(), lodestone_types::ErrorKind::Conflict);
@@ -587,15 +592,19 @@ mod tests {
         let id = InstanceId::new("does-not-exist");
         let mut rx = t.core.subscribe();
         let job = t.core.launch().play(&id).unwrap();
-        let events = until(&mut rx, |e| {
-            matches!(e, CoreEvent::Progress(p) if p.job == job && p.kind.is_terminal())
-        });
+        let events = until(
+            &mut rx,
+            |e| matches!(e, CoreEvent::Progress(p) if p.job == job && p.kind.is_terminal()),
+        );
         let Some(CoreEvent::Progress(p)) = events.last() else {
             unreachable!()
         };
         assert!(matches!(
             &p.kind,
-            lodestone_types::ProgressKind::Failed { error: lodestone_types::ErrorKind::NotFound, .. }
+            lodestone_types::ProgressKind::Failed {
+                error: lodestone_types::ErrorKind::NotFound,
+                ..
+            }
         ));
         // The reservation is released when the job ends.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -626,9 +635,10 @@ mod tests {
         t.core.cancel(job);
         let result = futures::executor::block_on(task);
         assert!(matches!(result, Err(Error::Cancelled)));
-        until(&mut rx, |e| {
-            matches!(e, CoreEvent::Progress(p) if p.kind == lodestone_types::ProgressKind::Cancelled)
-        });
+        until(
+            &mut rx,
+            |e| matches!(e, CoreEvent::Progress(p) if p.kind == lodestone_types::ProgressKind::Cancelled),
+        );
         assert_eq!(t.core.job(job).unwrap().state, crate::JobState::Cancelled);
         assert_eq!(
             done.recv_timeout(Duration::from_secs(5)),
@@ -640,11 +650,11 @@ mod tests {
     fn debug_builds_play_offline_without_saving_an_account() {
         let t = TestCore::start();
         let services = t.core.services().clone();
-        let identity =
-            futures::executor::block_on(t.core.run(async move {
-                identity_for_play(&services, None).await
-            }))
-            .unwrap();
+        let identity = futures::executor::block_on(
+            t.core
+                .run(async move { identity_for_play(&services, None).await }),
+        )
+        .unwrap();
         if cfg!(debug_assertions) {
             assert_eq!(identity.kind, lodestone_types::AccountKind::DevOffline);
             assert_eq!(identity.profile.name, crate::accounts::DEV_OFFLINE_NAME);

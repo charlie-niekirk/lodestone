@@ -83,12 +83,10 @@ impl InstancesApi {
     /// Replace the instance's setting overrides.
     pub fn set_settings(&self, id: &InstanceId, settings: InstanceSettings) -> CoreTask<Instance> {
         let id = id.clone();
-        self.change(|s| {
-            async move {
-                s.instances
-                    .update(&id, move |c| c.settings = settings)
-                    .await
-            }
+        self.change(|s| async move {
+            s.instances
+                .update(&id, move |c| c.settings = settings)
+                .await
         })
     }
 
@@ -117,7 +115,8 @@ impl InstancesApi {
     /// Launcher-wide defaults (`settings.toml`).
     pub fn global_settings(&self) -> CoreTask<GlobalSettings> {
         let instances = self.services.instances.clone();
-        self.services.task(async move { instances.load_global().await })
+        self.services
+            .task(async move { instances.load_global().await })
     }
 
     pub fn save_global_settings(&self, settings: GlobalSettings) -> CoreTask<()> {
@@ -153,7 +152,14 @@ mod tests {
         let created = block_on(t.core.instances().create(vanilla("Alpha", "26.3"))).unwrap();
         assert!(matches!(rx.try_recv(), Some(CoreEvent::InstancesChanged)));
         assert_eq!(created.config.game_version.as_str(), "26.3");
-        assert!(t.dir.path().join("instances").join(created.id.as_str()).join("instance.toml").is_file());
+        assert!(
+            t.dir
+                .path()
+                .join("instances")
+                .join(created.id.as_str())
+                .join("instance.toml")
+                .is_file()
+        );
 
         let err = block_on(t.core.instances().create(vanilla("Nope", "9.9.9"))).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
