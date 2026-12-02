@@ -1630,6 +1630,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "deunicode"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abd57806937c9cc163efc8ea3910e00a62e2aeb0b8119f1793a978088f8f6b04"
+
+[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4478,7 +4484,18 @@ dependencies = [
 name = "lodestone-instance"
 version = "0.0.1"
 dependencies = [
+ "deunicode",
+ "image",
+ "lodestone-store",
  "lodestone-types",
+ "pretty_assertions",
+ "reflink-copy",
+ "serde",
+ "tempfile",
+ "time",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "tracing",
 ]
 
 [[package]]
