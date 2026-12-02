@@ -13,10 +13,16 @@ name = "lodestone"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
+futures.workspace = true
+lodestone-auth.workspace = true
+lodestone-instance.workspace = true
+lodestone-launch.workspace = true
+lodestone-net.workspace = true
+lodestone-store.workspace = true
 lodestone-types.workspace = true
 lodestone-ui.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
