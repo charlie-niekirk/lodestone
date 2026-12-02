@@ -359,23 +359,29 @@ async fn read_lines(mut pipe: impl AsyncRead + Unpin, mut f: impl FnMut(String))
                 let mut start = 0;
                 for (i, b) in chunk[..n].iter().enumerate() {
                     if *b == b'\n' {
-                        pending.extend_from_slice(&chunk[start..=i]);
+                        append_capped(&mut pending, &chunk[start..i], &mut emit);
                         emit(&pending);
                         pending.clear();
                         start = i + 1;
                     }
                 }
-                pending.extend_from_slice(&chunk[start..n]);
-                while pending.len() > MAX_LINE {
-                    let rest = pending.split_off(MAX_LINE);
-                    emit(&pending);
-                    pending = rest;
-                }
+                append_capped(&mut pending, &chunk[start..n], &mut emit);
             }
         }
     }
     if !pending.is_empty() {
         emit(&pending);
+    }
+}
+
+/// Appends `bytes` to the line in progress, emitting [`MAX_LINE`]-sized pieces while it is
+/// longer than that (what is left is at most `MAX_LINE`).
+fn append_capped(pending: &mut Vec<u8>, bytes: &[u8], emit: &mut impl FnMut(&[u8])) {
+    pending.extend_from_slice(bytes);
+    while pending.len() > MAX_LINE {
+        let rest = pending.split_off(MAX_LINE);
+        emit(pending);
+        *pending = rest;
     }
 }
 
@@ -679,4 +685,35 @@ fn find_crash_report(game_dir: &Path, since: SystemTime) -> Option<PathBuf> {
         })
         .max_by_key(|(t, _)| *t)
         .map(|(_, p)| p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn lines_of(input: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        read_lines(input, |l| out.push(l)).await;
+        out
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_capped_whichever_read_brings_the_newline() {
+        // A slice reader returns 16 KiB per read: the line reaches exactly MAX_LINE, then the
+        // read with its last bytes also carries the newline.
+        for extra in [0, 1, 100, MAX_LINE, 3 * MAX_LINE + 7] {
+            let mut input = vec![b'x'; MAX_LINE + extra];
+            input.extend_from_slice(b"\nnext\n");
+            let lines = lines_of(&input).await;
+            assert!(lines.iter().all(|l| l.len() <= MAX_LINE), "extra {extra}");
+            let xs: usize = lines
+                .iter()
+                .filter(|l| l.starts_with('x'))
+                .map(String::len)
+                .sum();
+            assert_eq!(xs, MAX_LINE + extra);
+            assert_eq!(lines.last().map(String::as_str), Some("next"));
+        }
+        assert_eq!(lines_of(b"a\r\n\nb").await, ["a", "", "b"]);
+    }
 }
