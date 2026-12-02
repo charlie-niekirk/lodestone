@@ -1,0 +1,13 @@
+Property settings:
+    java.class.version = 65.0
+    java.home = /usr/lib/jvm/zulu21-ca-arm64
+    java.runtime.version = 21.0.4+7-LTS
+    java.specification.version = 21
+    java.vendor = Azul Systems, Inc.
+    java.version = 21.0.4
+    os.arch = aarch64
+    os.name = Linux
+
+openjdk version "21.0.4" 2024-07-16 LTS
+OpenJDK Runtime Environment Zulu21.36+17-CA (build 21.0.4+7-LTS)
+OpenJDK 64-Bit Server VM Zulu21.36+17-CA (build 21.0.4+7-LTS, mixed mode, sharing)

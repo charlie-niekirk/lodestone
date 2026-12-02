@@ -8,8 +8,27 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Real downloads from Mojang and Adoptium (`cargo test -p lodestone-java --features live-tests -- --ignored`).
+live-tests = []
+
 [dependencies]
 lodestone-types.workspace = true
+lodestone-store.workspace = true
+lodestone-net.workspace = true
+lodestone-meta.workspace = true
+flate2.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

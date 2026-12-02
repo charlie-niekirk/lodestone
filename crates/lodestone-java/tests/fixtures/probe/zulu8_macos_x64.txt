@@ -1,0 +1,18 @@
+Property settings:
+    file.encoding = UTF-8
+    java.class.path = 
+    java.class.version = 52.0
+    java.home = /Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home/jre
+    java.runtime.version = 1.8.0_412-b08
+    java.specification.version = 1.8
+    java.vendor = Azul Systems, Inc.
+    java.vendor.url = http://www.azul.com/
+    java.version = 1.8.0_412
+    java.vm.name = OpenJDK 64-Bit Server VM
+    os.arch = x86_64
+    os.name = Mac OS X
+    sun.arch.data.model = 64
+
+openjdk version "1.8.0_412"
+OpenJDK Runtime Environment (Zulu 8.78.0.19-CA-macos-x64) (build 1.8.0_412-b08)
+OpenJDK 64-Bit Server VM (Zulu 8.78.0.19-CA-macos-x64) (build 25.412-b08, mixed mode)
