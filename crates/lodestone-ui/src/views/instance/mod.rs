@@ -147,7 +147,7 @@ impl Render for InstanceView {
                 Tab::new()
                     .label(entry.label)
                     .aria_label(SharedString::from(format!("{} tab", entry.label)))
-                    .icon(Icon::new(entry.icon))
+                    .prefix(Icon::new(entry.icon))
             }));
 
         v_flex()
