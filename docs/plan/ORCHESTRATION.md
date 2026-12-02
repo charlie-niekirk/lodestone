@@ -20,7 +20,9 @@ done by **worker** sessions, each checked by a fresh-context **reviewer**.
    with the brief + `gh pr diff`. Findings go back to the **same** worker via message.
    After 3 failed repair rounds: re-run the PR on Opus, or escalate to the user.
 4. Orchestrator checks the brief's acceptance commands against the branch itself, then
-   `gh pr merge <n> --squash --delete-branch`. In-flight workers are told to rebase on `main`.
+   `gh pr merge <n> --squash --delete-branch`, then immediately removes that worker's worktree and local
+   branch (`git worktree remove --force <path> && git worktree prune && git branch -D pr/<id>-<slug>`) — each
+   worktree carries a multi-GB `target/`. In-flight workers are told to rebase on `main`.
 
 ### Worker starter prompt
 
