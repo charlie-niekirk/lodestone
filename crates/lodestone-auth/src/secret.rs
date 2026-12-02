@@ -92,15 +92,60 @@ impl FileStore {
     fn write(&self, map: &BTreeMap<String, Secret>) -> Result<()> {
         let text = toml::to_string(map)
             .map_err(|_| Error::other("could not serialize the secrets file"))?;
-        lodestone_store::atomic_write_with(&self.path, |f| {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            std::io::Write::write_all(f, text.as_bytes())
-        })
+        write_private(&self.path, text.as_bytes())
     }
+}
+
+/// Atomically write a file that is owner-only from the moment it exists: a sibling
+/// temp file created with mode 0600, fsync, rename, fsync the directory. A parent
+/// directory created here gets mode 0700.
+#[cfg(unix)]
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    if !parent.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| Error::io(parent, e))?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = parent.join(format!(".{name}.tmp-{}", lodestone_store::unique_suffix()));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| Error::io(&tmp, e))?;
+        file.write_all(bytes).map_err(|e| Error::io(&tmp, e))?;
+        file.sync_all().map_err(|e| Error::io(&tmp, e))?;
+        drop(file);
+        std::fs::rename(&tmp, path).map_err(|e| Error::io(path, e))?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Non-Unix: no POSIX modes; the file inherits the data directory's ACLs.
+#[cfg(not(unix))]
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    lodestone_store::atomic_write(path, bytes)
 }
 
 impl SecretStore for FileStore {
@@ -263,12 +308,38 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            // The data directory it created is owner-only too.
+            let mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
         }
         // A fresh instance reads what the first wrote.
         assert_eq!(
             FileStore::new(&path).get("b").unwrap().unwrap().expose(),
             "two"
         );
+    }
+
+    /// A pre-existing world-readable file is replaced by an owner-only one, and no
+    /// temp files are left behind.
+    #[cfg(unix)]
+    #[test]
+    fn file_store_tightens_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("secrets.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        FileStore::new(&path).set("k", &Secret::new("v")).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("secrets.toml")]);
     }
 
     #[test]

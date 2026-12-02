@@ -11,8 +11,8 @@ pub struct Account {
     pub id: AccountId,
     pub kind: AccountKind,
     pub profile: PlayerProfile,
-    /// Ownership of Minecraft: Java Edition was verified via entitlements.
-    /// Sticky: once verified it stays true (see [`launch_policy`]).
+    /// Result of the most recent entitlement check, **for display only**. The file is
+    /// user-editable, so [`launch_policy`] never trusts it; see [`Ownership`].
     #[serde(default)]
     pub owns_game: bool,
     /// When the account last completed the full sign-in chain.
@@ -61,25 +61,41 @@ impl AccountsFile {
 /// True in release builds, where the stricter policy applies.
 pub const RELEASE_BUILD: bool = !cfg!(debug_assertions);
 
+/// Evidence that a Microsoft account owns Minecraft: Java Edition. Never derived
+/// from `accounts.toml`, which the user can edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ownership {
+    /// This process ran the entitlement check; its result decides.
+    Fresh(bool),
+    /// No check in this process (offline), but an earlier verified sign-in left an
+    /// attestation in the secret store next to the refresh token.
+    Attested,
+    /// No check in this process and no attestation.
+    Unknown,
+}
+
+impl Ownership {
+    fn verified(self) -> bool {
+        matches!(self, Ownership::Fresh(true) | Ownership::Attested)
+    }
+}
+
 /// Whether `account` may launch the game. In release builds dev-offline accounts are
-/// rejected and Microsoft accounts need ownership verified at least once.
-pub fn launch_policy(account: &Account, release: bool) -> Result<()> {
+/// rejected and Microsoft accounts need `ownership` to be verified: a fresh check
+/// that found the game, or (offline only) a stored attestation. A fresh "not owned"
+/// always denies. `account.owns_game` is ignored.
+pub fn launch_policy(account: &Account, ownership: Ownership, release: bool) -> Result<()> {
     match account.kind {
         AccountKind::DevOffline if release => Err(Error::Auth(
             "Offline development accounts are not available in release builds.".into(),
         )),
         AccountKind::DevOffline => Ok(()),
-        AccountKind::Microsoft => {
-            if release && !(account.owns_game && account.last_verified.is_some()) {
-                Err(Error::Auth(format!(
-                    "{} does not own Minecraft: Java Edition (or ownership has not been \
-                     verified yet). Sign in again after buying the game.",
-                    account.profile.name
-                )))
-            } else {
-                Ok(())
-            }
-        }
+        AccountKind::Microsoft if release && !ownership.verified() => Err(Error::Auth(format!(
+            "{} does not own Minecraft: Java Edition (or ownership has not been \
+             verified yet). Sign in again after buying the game.",
+            account.profile.name
+        ))),
+        AccountKind::Microsoft => Ok(()),
         _ => Err(Error::Unsupported("unknown account kind".into())),
     }
 }
@@ -132,27 +148,42 @@ mod tests {
 
     #[test]
     fn release_policy() {
-        let ms_ok = account(AccountKind::Microsoft, true, true);
-        let ms_unowned = account(AccountKind::Microsoft, false, true);
-        let ms_unverified = account(AccountKind::Microsoft, true, false);
+        use Ownership::*;
+        let ms = account(AccountKind::Microsoft, true, true);
         let dev = account(AccountKind::DevOffline, false, false);
 
-        assert!(launch_policy(&ms_ok, true).is_ok());
+        assert!(launch_policy(&ms, Fresh(true), true).is_ok());
+        assert!(launch_policy(&ms, Attested, true).is_ok());
         assert!(matches!(
-            launch_policy(&ms_unowned, true),
+            launch_policy(&ms, Fresh(false), true),
             Err(Error::Auth(_))
         ));
         assert!(matches!(
-            launch_policy(&ms_unverified, true),
+            launch_policy(&ms, Unknown, true),
             Err(Error::Auth(_))
         ));
-        assert!(matches!(launch_policy(&dev, true), Err(Error::Auth(_))));
+        assert!(matches!(
+            launch_policy(&dev, Fresh(true), true),
+            Err(Error::Auth(_))
+        ));
         assert!(!visible(&dev, true));
 
         // Debug builds are permissive.
-        assert!(launch_policy(&ms_unowned, false).is_ok());
-        assert!(launch_policy(&dev, false).is_ok());
+        assert!(launch_policy(&ms, Fresh(false), false).is_ok());
+        assert!(launch_policy(&ms, Unknown, false).is_ok());
+        assert!(launch_policy(&dev, Unknown, false).is_ok());
         assert!(visible(&dev, false));
+    }
+
+    #[test]
+    fn tampered_owns_game_is_ignored() {
+        // Someone set `owns_game = true` (and a timestamp) in accounts.toml.
+        let tampered = account(AccountKind::Microsoft, true, true);
+        assert!(launch_policy(&tampered, Ownership::Fresh(false), true).is_err());
+        assert!(launch_policy(&tampered, Ownership::Unknown, true).is_err());
+        // And a genuine owner whose file says otherwise is still allowed.
+        let stale = account(AccountKind::Microsoft, false, false);
+        assert!(launch_policy(&stale, Ownership::Fresh(true), true).is_ok());
     }
 
     #[test]

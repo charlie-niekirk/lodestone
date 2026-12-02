@@ -1,7 +1,7 @@
 //! Shared wiremock setup for the integration tests.
 #![allow(dead_code, clippy::unwrap_used)]
 
-use lodestone_auth::{AccountManager, Endpoints, MemoryStore};
+use lodestone_auth::{AccountManager, Endpoints, MemoryStore, SecretStore, Timing};
 use lodestone_net::HttpClient;
 use lodestone_store::DataDirs;
 use std::sync::Arc;
@@ -49,6 +49,15 @@ pub fn all_tokens() -> Vec<String> {
     .collect()
 }
 
+/// Short timings so polling and timeout tests run quickly.
+pub fn fast_timing() -> Timing {
+    Timing {
+        min_poll_interval: Duration::from_millis(1),
+        slow_down_step: Duration::from_millis(20),
+        browser_timeout: Duration::from_secs(60),
+    }
+}
+
 pub fn json(status: u16, name: &str) -> ResponseTemplate {
     ResponseTemplate::new(status).set_body_json(fixture(name))
 }
@@ -81,10 +90,10 @@ impl Env {
         }
     }
 
-    fn manager_for(
+    pub fn manager_for(
         server: &MockServer,
         dirs: &DataDirs,
-        secrets: Arc<MemoryStore>,
+        secrets: Arc<dyn SecretStore>,
         client_id: Option<&str>,
     ) -> AccountManager {
         AccountManager::with_parts(
@@ -94,6 +103,7 @@ impl Env {
             Endpoints::with_base(&server.uri()),
             client_id.map(str::to_owned),
         )
+        .with_timing(fast_timing())
     }
 
     /// A second manager over the same files and secrets but an empty token cache,

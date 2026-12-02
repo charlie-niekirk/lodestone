@@ -16,10 +16,10 @@ mod msa;
 mod secret;
 mod xbox;
 
-pub use account::{Account, RELEASE_BUILD, launch_policy, offline_uuid};
+pub use account::{Account, Ownership, RELEASE_BUILD, launch_policy, offline_uuid};
 pub use config::{MSA_CLIENT_ID, MSA_CLIENT_ID_ENV, MSA_SCOPE, msa_client_id, resolve_client_id};
 pub use endpoints::Endpoints;
 pub use lodestone_types as types;
-pub use manager::{AccountManager, BrowserSignIn, DeviceCodePrompt};
+pub use manager::{AccountManager, BrowserSignIn, DeviceCodePrompt, Timing};
 pub use secret::{AutoStore, FileStore, KeyringStore, MemoryStore, SecretStore};
 pub use xbox::xsts_error_message;

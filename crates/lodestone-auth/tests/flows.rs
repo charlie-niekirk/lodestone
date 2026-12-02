@@ -6,7 +6,7 @@ mod common;
 
 use base64::Engine as _;
 use common::*;
-use lodestone_auth::{SecretStore, launch_policy};
+use lodestone_auth::{Ownership, SecretStore, launch_policy};
 use lodestone_types::{AccountId, AccountKind, Error};
 use sha2::Digest as _;
 use std::time::Duration;
@@ -49,7 +49,11 @@ async fn device_code_full_chain_with_pending() {
     );
     assert!(account.owns_game);
     assert!(account.last_verified.is_some());
-    assert!(launch_policy(&account, true).is_ok());
+    assert!(launch_policy(&account, Ownership::Fresh(true), true).is_ok());
+    assert_eq!(
+        env.manager.ownership(&account.id).await.unwrap(),
+        Ownership::Fresh(true)
+    );
 
     // Persisted: account listed and active, refresh token in the secret store only.
     assert_eq!(env.manager.list().await.unwrap(), vec![account.clone()]);
@@ -233,8 +237,13 @@ async fn missing_entitlement_means_not_owned() {
     let account = env.sign_in().await;
     assert!(!account.owns_game);
     // Release builds refuse to launch it; debug builds allow it.
-    assert!(matches!(launch_policy(&account, true), Err(Error::Auth(_))));
-    assert!(launch_policy(&account, false).is_ok());
+    let ownership = env.manager.ownership(&account.id).await.unwrap();
+    assert_eq!(ownership, Ownership::Fresh(false));
+    assert!(matches!(
+        launch_policy(&account, ownership, true),
+        Err(Error::Auth(_))
+    ));
+    assert!(launch_policy(&account, ownership, false).is_ok());
     if cfg!(debug_assertions) {
         env.manager.launch_identity(&account.id).await.unwrap();
     }
@@ -324,7 +333,10 @@ async fn dev_offline_accounts() {
     assert_eq!(id.kind, AccountKind::DevOffline);
     assert_eq!(id.user_type, "legacy");
     assert_eq!(id.xuid, None);
-    assert!(matches!(launch_policy(&a, true), Err(Error::Auth(_))));
+    assert!(matches!(
+        launch_policy(&a, Ownership::Unknown, true),
+        Err(Error::Auth(_))
+    ));
 
     // Removing the active account promotes the next one.
     env.manager.remove(&b.id).await.unwrap();
