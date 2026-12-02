@@ -48,3 +48,17 @@ fn asset_index_parses() {
     );
     assert_eq!(idx.total_size(), 9101 + 625397 + 635867 + 19950 + 36376);
 }
+
+#[test]
+fn legacy_asset_indexes_parse() {
+    let legacy =
+        AssetIndex::parse(&fixture_bytes("asset_index_legacy_trimmed.json")).expect("parses");
+    assert!(legacy.r#virtual && !legacy.map_to_resources);
+    assert_eq!(legacy.objects.len(), 3);
+    assert_eq!(legacy.objects["icons/icon_16x16.png"].size, 3665);
+
+    let pre16 =
+        AssetIndex::parse(&fixture_bytes("asset_index_pre-1.6_trimmed.json")).expect("parses");
+    assert!(pre16.map_to_resources && !pre16.r#virtual);
+    assert!(pre16.objects.contains_key("READ_ME_I_AM_VERY_IMPORTANT"));
+}

@@ -80,6 +80,7 @@ pub mod feature {
 /// changing this crate: [`Features::set`] stores unknown names in [`Features::extra`], and rule
 /// evaluation reads them back through [`Features::get`]. A feature that is not set is `false`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Features {
     pub is_demo_user: bool,
     pub has_custom_resolution: bool,
@@ -421,6 +422,12 @@ mod tests {
         assert!(f.is_quick_play_multiplayer);
         assert!(f.extra.is_empty());
         assert!(f.get(feature::IS_QUICK_PLAY_MULTIPLAYER));
+    }
+
+    #[test]
+    fn features_deserialize_partially() {
+        let f: Features = serde_json::from_value(json!({ "is_demo_user": true })).unwrap();
+        assert!(f.is_demo_user && !f.has_custom_resolution && f.extra.is_empty());
     }
 
     #[test]

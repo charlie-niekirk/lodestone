@@ -148,8 +148,10 @@ impl VersionJson {
     /// Merges this child (loader profile) over `parent` (usually vanilla):
     ///
     /// * libraries: the child's first, then the parent's minus any whose
-    ///   `group:artifact[:classifier]` the child already provides (child wins). Duplicates
-    ///   *within* one side are kept, so natives entries survive;
+    ///   [`Library::dedupe_key`] the child already provides (child wins). Duplicates *within*
+    ///   one side are kept. A parent entry with a legacy `natives` map is only replaced by a
+    ///   child natives-map entry; if the child replaces just the plain jar, the parent entry
+    ///   stays for its natives but loses its classpath jar;
     /// * `arguments.game` / `jvm`: parent's, then the child's. A legacy parent's
     ///   `minecraftArguments` is kept unless the child sets its own;
     /// * `mainClass`, `javaVersion`, `type`, `assets`, `assetIndex`, `logging`, times:
@@ -162,12 +164,20 @@ impl VersionJson {
 
         let child_keys: HashSet<String> = child.libraries.iter().map(Library::dedupe_key).collect();
         let mut libraries = child.libraries;
-        libraries.extend(
-            parent
-                .libraries
-                .into_iter()
-                .filter(|l| !child_keys.contains(&l.dedupe_key())),
-        );
+        for mut lib in parent.libraries {
+            if child_keys.contains(&lib.dedupe_key()) {
+                continue;
+            }
+            // A parent natives-map entry survives a child that replaces only the plain jar, but
+            // in its natives role alone: its own classpath jar is the version the child replaced.
+            if !lib.natives.is_empty()
+                && child_keys.contains(&lib.artifact_key())
+                && let Some(d) = lib.downloads.as_mut()
+            {
+                d.artifact = None;
+            }
+            libraries.push(lib);
+        }
 
         let arguments = match (parent.arguments, child.arguments) {
             (None, c) => c,
@@ -309,6 +319,67 @@ mod tests {
         let args = m.arguments.unwrap();
         assert_eq!(args.game.len(), 2);
         assert_eq!(args.jvm.len(), 2);
+    }
+
+    #[test]
+    fn merge_child_plain_override_keeps_parent_natives() {
+        use crate::rules::RuleContext;
+        use lodestone_types::{Arch, Os, Platform};
+
+        let parent = v(json!({
+            "id": "1.16.5",
+            "libraries": [
+                { "name": "org.lwjgl:lwjgl:3.2.2",
+                  "downloads": { "artifact": { "path": "lwjgl-3.2.2.jar", "url": "u", "sha1": "s", "size": 1 } } },
+                { "name": "org.lwjgl:lwjgl:3.2.2",
+                  "natives": { "linux": "natives-linux" },
+                  "downloads": {
+                      "artifact": { "path": "lwjgl-3.2.2.jar", "url": "u", "sha1": "s", "size": 1 },
+                      "classifiers": { "natives-linux": { "path": "lwjgl-3.2.2-natives-linux.jar", "url": "u", "sha1": "s", "size": 1 } }
+                  } }
+            ]
+        }));
+        let child = v(json!({
+            "id": "loader",
+            "inheritsFrom": "1.16.5",
+            "libraries": [{ "name": "org.lwjgl:lwjgl:3.2.3", "url": "https://example.org/" }]
+        }));
+        let m = child.merge_inherits(parent);
+        assert_eq!(
+            m.libraries.len(),
+            2,
+            "plain parent entry replaced, natives entry kept"
+        );
+
+        let ctx = RuleContext::new(Platform {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        });
+        let libs = crate::resolve_libraries(&m, &ctx);
+        let cp: Vec<&str> = libs.classpath.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(
+            cp,
+            ["org/lwjgl/lwjgl/3.2.3/lwjgl-3.2.3.jar"],
+            "no stale 3.2.2 jar"
+        );
+        assert_eq!(libs.natives.len(), 1);
+        assert_eq!(
+            libs.natives[0].artifact.path,
+            "lwjgl-3.2.2-natives-linux.jar"
+        );
+    }
+
+    #[test]
+    fn merge_child_natives_entry_replaces_parent_natives_entry() {
+        let parent = v(json!({ "id": "p", "libraries": [
+            { "name": "a:b:1", "natives": { "linux": "natives-linux" } }
+        ] }));
+        let child = v(json!({ "id": "c", "libraries": [
+            { "name": "a:b:2", "natives": { "linux": "natives-linux" } }
+        ] }));
+        let m = child.merge_inherits(parent);
+        let names: Vec<&str> = m.libraries.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["a:b:2"]);
     }
 
     #[test]

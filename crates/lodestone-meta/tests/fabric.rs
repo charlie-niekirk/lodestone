@@ -17,25 +17,36 @@ struct MergedGolden {
 }
 
 fn fabric() -> VersionJson {
-    VersionJson::parse(&fixture_bytes("fabric-loader-0.16.14-1.20.1.json")).expect("parses")
+    VersionJson::parse(&fixture_bytes("fabric-loader-0.20.1-1.21.1.json")).expect("parses")
 }
 
 #[test]
 fn fabric_profile_parses() {
     let f = fabric();
-    assert_eq!(f.inherits_from.as_ref().map(|v| v.as_str()), Some("1.20.1"));
+    assert_eq!(f.inherits_from.as_ref().map(|v| v.as_str()), Some("1.21.1"));
     assert!(f.release_time.is_some(), "`+0000` timestamps are accepted");
     assert_eq!(f.java_version, None);
+    // Real profiles carry hashes on most libraries but not on intermediary/loader.
+    let asm = &f.libraries[0];
+    assert!(
+        asm.sha1.is_some() && asm.sha256.is_some() && asm.sha512.is_some() && asm.size.is_some()
+    );
+    let loader = f.libraries.last().expect("libraries");
+    assert!(loader.name.starts_with("net.fabricmc:fabric-loader:"));
+    assert_eq!(loader.sha1, None);
+    let a = asm.classpath_artifact().expect("artifact");
+    assert_eq!(a.sha1, asm.sha1);
+    assert_eq!(a.sha512, asm.sha512);
 }
 
 #[test]
-fn merged_fabric_1_20_1() {
-    let merged = fabric().merge_inherits(version("1.20.1"));
-    assert_eq!(merged.id.as_str(), "fabric-loader-0.16.14-1.20.1");
+fn merged_fabric_1_21_1() {
+    let merged = fabric().merge_inherits(version("1.21.1"));
+    assert_eq!(merged.id.as_str(), "fabric-loader-0.20.1-1.21.1");
     assert_eq!(merged.inherits_from, None);
-    assert_eq!(merged.client_jar_id(), "1.20.1");
-    assert_eq!(merged.java_requirement().major, 17);
-    assert_eq!(merged.assets.as_deref(), Some("5"));
+    assert_eq!(merged.client_jar_id(), "1.21.1");
+    assert_eq!(merged.java_requirement().major, 21);
+    assert_eq!(merged.assets.as_deref(), Some("17"));
     assert!(merged.client_download().is_some());
     assert!(merged.logging.contains_key("client"));
 
@@ -48,7 +59,7 @@ fn merged_fabric_1_20_1() {
         .map(|a| (a.path, a.url))
         .collect();
     insta::assert_json_snapshot!(
-        "fabric_1.20.1__linux_x86_64",
+        "fabric_1.21.1__linux_x86_64",
         MergedGolden {
             main_class: merged.main_class.clone(),
             classpath,
@@ -63,7 +74,7 @@ fn merged_fabric_over_legacy_parent_keeps_minecraft_arguments() {
     // Mixed styles: a 1.12.2-era parent with `minecraftArguments` and a Fabric child with
     // `arguments.jvm`. Both must survive.
     let mut child = fabric();
-    child.id = "fabric-loader-0.16.14-1.12.2".into();
+    child.id = "fabric-loader-0.20.1-1.12.2".into();
     child.inherits_from = Some("1.12.2".into());
     let merged = child.merge_inherits(version("1.12.2"));
     assert!(merged.is_legacy_arguments());

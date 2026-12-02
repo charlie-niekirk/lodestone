@@ -172,9 +172,21 @@ pub fn maven_path(coords: &str) -> Result<String> {
 }
 
 impl Library {
-    /// `group:artifact[:classifier]` — the identity used when a child profile overrides a
-    /// parent's library. Falls back to the raw name if it is not a valid coordinate.
+    /// The identity used when a child profile overrides a parent's library:
+    /// `group:artifact[:classifier]`, plus `:natives` for entries with a legacy `natives` map,
+    /// so a child that only replaces the plain jar does not silently drop the parent's natives.
+    /// Falls back to the raw name if it is not a valid coordinate.
     pub fn dedupe_key(&self) -> String {
+        let key = self.artifact_key();
+        if self.natives.is_empty() {
+            key
+        } else {
+            format!("{key}:natives")
+        }
+    }
+
+    /// `group:artifact[:classifier]`, ignoring any `natives` map.
+    pub(crate) fn artifact_key(&self) -> String {
         match Coordinate::parse(&self.name) {
             Ok(c) => match c.classifier {
                 Some(cl) => format!("{}:{}:{cl}", c.group, c.artifact),
@@ -201,7 +213,7 @@ impl Library {
                 self.artifact_from_download(a, &self.name)
             }
             None if !self.natives.is_empty() => None,
-            None => self.artifact_from_maven(&self.name),
+            None => self.artifact_from_maven(&self.name, true),
         }
     }
 
@@ -238,7 +250,8 @@ impl Library {
                     return None;
                 }
             },
-            None => self.artifact_from_maven(&name)?,
+            // The top-level hashes describe the main jar, not the classifier jar.
+            None => self.artifact_from_maven(&name, false)?,
         };
         Some(NativeArtifact {
             artifact,
@@ -272,7 +285,9 @@ impl Library {
         })
     }
 
-    fn artifact_from_maven(&self, name: &str) -> Option<LibraryArtifact> {
+    /// `with_hashes`: whether the library's top-level `sha1`/`size`/... describe this file
+    /// (true for the main jar, false for a natives classifier jar).
+    fn artifact_from_maven(&self, name: &str, with_hashes: bool) -> Option<LibraryArtifact> {
         let path = match maven_path(name) {
             Ok(p) => p,
             Err(err) => {
@@ -286,6 +301,17 @@ impl Library {
             .filter(|u| !u.is_empty())
             .unwrap_or(crate::LIBRARIES_URL);
         let url = format!("{}/{}", base.trim_end_matches('/'), path);
+        if !with_hashes {
+            return Some(LibraryArtifact {
+                path,
+                url: Some(url),
+                sha1: None,
+                size: None,
+                name: name.to_owned(),
+                sha256: None,
+                sha512: None,
+            });
+        }
         Some(LibraryArtifact {
             path,
             url: Some(url),
@@ -361,6 +387,20 @@ pub fn needs_rosetta(v: &VersionJson, host: Platform) -> bool {
     any_native && !any_arm64
 }
 
+/// The platform the game should run as on `host`: `x86_64` (under Rosetta) when
+/// [`needs_rosetta`] says so, otherwise `host`. Use it for [`RuleContext::platform`] and to
+/// pick the Java runtime's architecture.
+pub fn effective_platform(v: &VersionJson, host: Platform) -> Platform {
+    if needs_rosetta(v, host) {
+        Platform {
+            os: host.os,
+            arch: Arch::X86_64,
+        }
+    } else {
+        host
+    }
+}
+
 fn is_arm64_classifier(classifier: &str) -> bool {
     classifier.contains("arm64")
         || classifier.contains("aarch64")
@@ -418,6 +458,10 @@ mod tests {
             "org.lwjgl:lwjgl:natives-linux"
         );
         assert_eq!(k("x:y:1@zip"), "x:y");
+        let natives = lib(
+            json!({ "name": "org.lwjgl:lwjgl:3.2.2", "natives": { "linux": "natives-linux" } }),
+        );
+        assert_eq!(natives.dedupe_key(), "org.lwjgl:lwjgl:natives");
         assert_eq!(k("not a coordinate"), "not a coordinate");
     }
 
@@ -502,13 +546,20 @@ mod tests {
     fn legacy_natives_without_downloads_use_maven() {
         let l = lib(json!({
             "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.1",
-            "natives": { "linux": "natives-linux" }
+            "natives": { "linux": "natives-linux" },
+            "sha1": "main-jar-sha1",
+            "size": 123
         }));
         let n = l.native_artifact(LINUX64).unwrap();
         assert_eq!(
             n.artifact.path,
             "org/lwjgl/lwjgl/lwjgl-platform/2.9.1/lwjgl-platform-2.9.1-natives-linux.jar"
         );
+        assert_eq!(
+            n.artifact.sha1, None,
+            "main jar's hash must not apply to natives"
+        );
+        assert_eq!(n.artifact.size, None);
         assert!(l.classpath_artifact().is_none());
     }
 }

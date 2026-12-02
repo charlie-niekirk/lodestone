@@ -152,6 +152,10 @@ fn evaluate(args: &[Argument], ctx: &RuleContext, out: &mut Vec<String>) {
 
 /// The JVM arguments the official launcher adds for versions that only have
 /// `minecraftArguments` (pre-1.13).
+///
+/// Deliberately **no** `-XstartOnFirstThread`: these versions use LWJGL 2, which drives AWT on
+/// macOS and hangs at window creation with that flag. LWJGL 3 versions carry the flag in their
+/// own `arguments.jvm` under an `osx` rule.
 fn legacy_jvm_defaults() -> Vec<Argument> {
     let when = |os: OsRule, value: &[&str]| Argument::Conditional {
         rules: vec![Rule {
@@ -168,7 +172,6 @@ fn legacy_jvm_defaults() -> Vec<Argument> {
         version_range: None,
     };
     vec![
-        when(os(Some("osx"), None, None), &["-XstartOnFirstThread"]),
         when(
             os(Some("windows"), None, None),
             &[
@@ -192,8 +195,9 @@ fn legacy_jvm_defaults() -> Vec<Argument> {
 ///
 /// * Modern versions: `arguments.jvm` / `arguments.game`, filtered by rules.
 /// * Legacy versions (`minecraftArguments`): the official launcher's default JVM arguments
-///   (`-Djava.library.path=${natives_directory}`, `-cp ${classpath}`, macOS
-///   `-XstartOnFirstThread`, ...) and the template split on whitespace. Any `arguments` a
+///   (`-Djava.library.path=${natives_directory}`, launcher brand/version, `-cp ${classpath}`,
+///   plus Windows/x86 extras; never `-XstartOnFirstThread`) and the template split on
+///   whitespace. Any `arguments` a
 ///   loader profile merged on top (e.g. Fabric's `-DFabricMcEmu=`) are appended.
 ///
 /// Placeholders are then substituted from `vars`; unknown ones stay verbatim (with a warning).
@@ -273,5 +277,16 @@ mod tests {
         assert!(out.contains(&"-Dos.name=Windows 10".to_owned()));
         assert!(out.contains(&"-Xss1M".to_owned()));
         assert!(!out.contains(&"-XstartOnFirstThread".to_owned()));
+
+        let osx = RuleContext::new(Platform {
+            os: Os::MacOs,
+            arch: Arch::X86_64,
+        });
+        let mut out = Vec::new();
+        evaluate(&legacy_jvm_defaults(), &osx, &mut out);
+        assert!(
+            !out.contains(&"-XstartOnFirstThread".to_owned()),
+            "LWJGL 2 hangs on macOS with -XstartOnFirstThread"
+        );
     }
 }

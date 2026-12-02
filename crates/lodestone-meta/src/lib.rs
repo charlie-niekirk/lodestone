@@ -11,7 +11,8 @@
 //! 1. [`VersionManifest::parse`] → pick a [`ManifestEntry`].
 //! 2. [`VersionJson::parse`] the entry's JSON; for a loader profile, [`VersionJson::merge_inherits`]
 //!    it over its parent.
-//! 3. [`needs_rosetta`] decides the effective [`Platform`](lodestone_types::Platform) on Apple Silicon.
+//! 3. [`effective_platform`] (via [`needs_rosetta`]) picks the platform to run as: `x86_64`
+//!    under Rosetta on Apple Silicon for versions without arm64 natives.
 //! 4. [`resolve_libraries`] → classpath + natives; [`build_arguments`] → JVM and game args.
 
 pub use lodestone_types as types;
@@ -31,7 +32,7 @@ pub use arguments::{
 pub use assets::{AssetIndex, AssetObject};
 pub use library::{
     DownloadArtifact, ExtractRules, Library, LibraryArtifact, LibraryDownloads, NativeArtifact,
-    ResolvedLibraries, maven_path, needs_rosetta, resolve_libraries,
+    ResolvedLibraries, effective_platform, maven_path, needs_rosetta, resolve_libraries,
 };
 pub use manifest::{Latest, ManifestEntry, VersionManifest, VersionType};
 pub use rules::{

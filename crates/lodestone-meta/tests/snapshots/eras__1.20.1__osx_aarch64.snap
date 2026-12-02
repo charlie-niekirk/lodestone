@@ -1,6 +1,6 @@
 ---
 source: crates/lodestone-meta/tests/eras.rs
-expression: "golden(id, platform, &ctx)"
+expression: "golden(id, &ctx)"
 ---
 {
   "java": {
@@ -8,6 +8,10 @@ expression: "golden(id, platform, &ctx)"
     "component": "java-runtime-gamma"
   },
   "needs_rosetta": false,
+  "effective_platform": {
+    "os": "osx",
+    "arch": "aarch64"
+  },
   "main_class": "net.minecraft.client.main.Main",
   "client_jar": "1.20.1",
   "classpath": [
