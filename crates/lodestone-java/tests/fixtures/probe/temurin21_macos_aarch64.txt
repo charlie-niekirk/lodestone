@@ -1,0 +1,60 @@
+Property settings:
+    file.encoding = UTF-8
+    file.separator = /
+    ftp.nonProxyHosts = local|*.local|169.254/16|*.169.254/16
+    http.nonProxyHosts = local|*.local|169.254/16|*.169.254/16
+    java.class.path = 
+    java.class.version = 65.0
+    java.home = /Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home
+    java.io.tmpdir = /tmp/
+    java.library.path = /Users/someone/Library/Java/Extensions
+        /Library/Java/Extensions
+        /Network/Library/Java/Extensions
+        /System/Library/Java/Extensions
+        /usr/lib/java
+        .
+    java.runtime.name = OpenJDK Runtime Environment
+    java.runtime.version = 21.0.13
+    java.specification.name = Java Platform API Specification
+    java.specification.vendor = Oracle Corporation
+    java.specification.version = 21
+    java.vendor = Eclipse Adoptium
+    java.vendor.url = https://github.com/Eclipse Adoptium/homebrew-core/issues
+    java.vendor.url.bug = https://github.com/Eclipse Adoptium/homebrew-core/issues
+    java.vendor.version = Temurin-21.0.13+11
+    java.version = 21.0.13
+    java.version.date = 2026-10-24
+    java.vm.compressedOopsMode = Non-zero disjoint base
+    java.vm.info = mixed mode, sharing
+    java.vm.name = OpenJDK 64-Bit Server VM
+    java.vm.specification.name = Java Virtual Machine Specification
+    java.vm.specification.vendor = Oracle Corporation
+    java.vm.specification.version = 21
+    java.vm.vendor = Eclipse Adoptium
+    java.vm.version = 21.0.13
+    jdk.debug = release
+    line.separator = \n 
+    native.encoding = UTF-8
+    os.arch = aarch64
+    os.name = Mac OS X
+    os.version = 27.2.1
+    path.separator = :
+    socksNonProxyHosts = local|*.local|169.254/16|*.169.254/16
+    stderr.encoding = UTF-8
+    stdout.encoding = UTF-8
+    sun.arch.data.model = 64
+    sun.boot.library.path = /Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/lib
+    sun.cpu.endian = little
+    sun.io.unicode.encoding = UnicodeBig
+    sun.java.launcher = SUN_STANDARD
+    sun.jnu.encoding = UTF-8
+    sun.management.compiler = HotSpot 64-Bit Tiered Compilers
+    user.country = GB
+    user.dir = /Users/someone/Projects/lodestone/.claude/worktrees/zen-dewdney-e19f68/crates/lodestone-java/tests/fixtures/probe
+    user.home = /Users/someone
+    user.language = en
+    user.name = cniekirk
+
+openjdk version "21.0.13" 2026-10-24
+OpenJDK Runtime Environment Eclipse Adoptium (build 21.0.13)
+OpenJDK 64-Bit Server VM Eclipse Adoptium (build 21.0.13, mixed mode, sharing)
