@@ -10,6 +10,20 @@ publish.workspace = true
 
 [dependencies]
 lodestone-types.workspace = true
+lodestone-store.workspace = true
+image.workspace = true
+reflink-copy.workspace = true
+serde.workspace = true
+time.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+# Transliterates non-ASCII instance names into filesystem-safe slugs.
+deunicode = "1.6.2"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
