@@ -77,6 +77,24 @@ pub struct CoreConfig {
     /// Don't refresh metadata from the network (the version list comes from the cache).
     /// Downloads a launch needs still happen.
     pub offline: bool,
+    /// Size of the core's runtime: `None` keeps Tokio's defaults (one worker per core, up
+    /// to 512 blocking threads). Tests use [`CoreConfig::small_runtime`].
+    pub runtime: Option<RuntimeSize>,
+}
+
+/// Thread counts for the core's Tokio runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeSize {
+    pub worker_threads: usize,
+    pub max_blocking_threads: usize,
+}
+
+impl RuntimeSize {
+    /// Enough for tests and fixtures, small enough to run many cores in parallel.
+    pub const SMALL: RuntimeSize = RuntimeSize {
+        worker_threads: 2,
+        max_blocking_threads: 8,
+    };
 }
 
 impl CoreConfig {
@@ -84,8 +102,15 @@ impl CoreConfig {
     pub fn at(dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: Some(dir.into()),
-            offline: false,
+            ..Self::default()
         }
+    }
+
+    /// Use a small runtime ([`RuntimeSize::SMALL`]); for tests and fixtures.
+    #[must_use]
+    pub fn small_runtime(mut self) -> Self {
+        self.runtime = Some(RuntimeSize::SMALL);
+        self
     }
 
     #[must_use]
@@ -136,9 +161,14 @@ impl Core {
         dirs.ensure()?;
         let db = Database::open(&dirs.database())?;
         let http = HttpClient::new()?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .thread_name("lodestone-core")
-            .enable_all()
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.thread_name("lodestone-core").enable_all();
+        if let Some(size) = config.runtime {
+            builder
+                .worker_threads(size.worker_threads.max(1))
+                .max_blocking_threads(size.max_blocking_threads.max(1));
+        }
+        let runtime = builder
             .build()
             .map_err(|e| Error::other(format!("could not start the core runtime: {e}")))?;
         let accounts = AccountManager::new(dirs.clone(), http.clone());
@@ -215,7 +245,7 @@ mod tests {
 
     fn core() -> (tempfile::TempDir, Core) {
         let dir = tempfile::tempdir().unwrap();
-        let core = Core::start(CoreConfig::at(dir.path()).offline(true)).unwrap();
+        let core = Core::start(CoreConfig::at(dir.path()).offline(true).small_runtime()).unwrap();
         (dir, core)
     }
 

@@ -32,11 +32,13 @@ impl Default for TestCore {
 }
 
 impl TestCore {
-    /// Start a core in a fresh temp dir with the manifest fixture cached.
+    /// Start a core in a fresh temp dir with the manifest fixture cached, on a small runtime
+    /// (tests run many cores in parallel).
     pub fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         seed_manifest(dir.path());
-        let core = Core::start(CoreConfig::at(dir.path()).offline(true)).expect("core starts");
+        let core = Core::start(CoreConfig::at(dir.path()).offline(true).small_runtime())
+            .expect("core starts");
         Self { core, dir }
     }
 

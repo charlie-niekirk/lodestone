@@ -671,38 +671,21 @@ mod tests {
         t.fake_game(id, body);
     }
 
-    /// Events until `stop` matches (or panic after 20 s).
+    /// Events until `stop` matches (or panic after 20 s). Polls on the test thread: no
+    /// timer threads, so parallel tests don't exhaust the OS thread limit.
     fn until(rx: &mut EventReceiver, stop: impl Fn(&CoreEvent) -> bool) -> Vec<CoreEvent> {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut seen = Vec::new();
         loop {
-            assert!(std::time::Instant::now() < deadline, "timed out: {seen:?}");
-            let next = futures::executor::block_on(async {
-                futures::future::select(
-                    Box::pin(rx.recv()),
-                    Box::pin(futures_timer(Duration::from_millis(200))),
-                )
-                .await
-            });
-            if let futures::future::Either::Left((Some(event), _)) = next {
+            while let Some(event) = rx.try_recv() {
                 let done = stop(&event);
                 seen.push(event);
                 if done {
                     return seen;
                 }
             }
-        }
-    }
-
-    /// A timer that doesn't need a Tokio context.
-    fn futures_timer(d: Duration) -> impl std::future::Future<Output = ()> {
-        let (tx, rx) = futures::channel::oneshot::channel::<()>();
-        std::thread::spawn(move || {
-            std::thread::sleep(d);
-            let _ = tx.send(());
-        });
-        async move {
-            let _ = rx.await;
+            assert!(std::time::Instant::now() < deadline, "timed out: {seen:?}");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -851,8 +834,17 @@ mod tests {
             .get(&id)
             .map(|l| l.iter().map(|l| l.text().to_owned()).collect())
             .unwrap_or_default();
-        let events = until(&mut rx, |e| matches!(e, CoreEvent::GameExited { .. }));
-        lines.extend(texts(&events));
+        // GameExited is emitted under the same lock: if the snapshot still shows the game
+        // running, its exit (and every later line) reaches `rx`; if not, the snapshot has all.
+        if matches!(snapshot.activity.get(&id), Some(Activity::Running(_))) {
+            let events = until(&mut rx, |e| matches!(e, CoreEvent::GameExited { .. }));
+            lines.extend(texts(&events));
+        } else {
+            assert!(
+                rx.try_recv()
+                    .is_none_or(|e| !matches!(e, CoreEvent::Log { .. }))
+            );
+        }
         let want: Vec<String> = (1..=3000).map(|n| n.to_string()).collect();
         assert_eq!(lines.len(), want.len(), "duplicated or missed lines");
         assert_eq!(lines, want);
