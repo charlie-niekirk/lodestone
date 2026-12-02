@@ -6,6 +6,7 @@
 mod cli;
 
 use clap::{Parser, Subcommand};
+use lodestone_core::{Core, CoreConfig};
 use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
@@ -74,49 +75,53 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Command::Ui);
-    if let Command::Ui = command {
-        lodestone_ui::run();
-        return ExitCode::SUCCESS;
-    }
-
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
+    let core = match Core::start(CoreConfig::default()) {
+        Ok(core) => core,
         Err(e) => {
-            eprintln!("error: could not start the async runtime: {e}");
+            eprintln!("error: could not start Lodestone: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(async move {
-        match command {
-            Command::Ui => Ok(ExitCode::SUCCESS),
-            Command::Versions { snapshots } => cli::versions(snapshots).await,
-            Command::Create {
-                name,
-                version,
-                group,
-            } => cli::create(name, version, group).await,
-            Command::Launch {
-                id,
-                dry_run,
-                dev_offline,
-                quit_after_render,
-                timeout,
-            } => {
-                cli::launch(cli::LaunchArgs {
+    if let Command::Ui = command {
+        lodestone_ui::run_with_core(core);
+        return ExitCode::SUCCESS;
+    }
+
+    // Commands run on the core's runtime; this thread just waits for them.
+    let task = core.run({
+        let core = core.clone();
+        async move {
+            match command {
+                Command::Ui => Ok(ExitCode::SUCCESS),
+                Command::Versions { snapshots } => cli::versions(core, snapshots).await,
+                Command::Create {
+                    name,
+                    version,
+                    group,
+                } => cli::create(core, name, version, group).await,
+                Command::Launch {
                     id,
                     dry_run,
                     dev_offline,
                     quit_after_render,
-                    timeout: timeout.map(std::time::Duration::from_secs),
-                })
-                .await
+                    timeout,
+                } => {
+                    cli::launch(
+                        core,
+                        cli::LaunchArgs {
+                            id,
+                            dry_run,
+                            dev_offline,
+                            quit_after_render,
+                            timeout: timeout.map(std::time::Duration::from_secs),
+                        },
+                    )
+                    .await
+                }
             }
         }
     });
-    match result {
+    match futures::executor::block_on(task) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("error: {e}");

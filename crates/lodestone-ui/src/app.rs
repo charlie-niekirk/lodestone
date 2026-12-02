@@ -1,12 +1,16 @@
 //! Root view: title bar + icon rail + the routed content.
 
-use crate::model::{AppModel, ThemePreference};
+pub mod quit;
+
+use crate::model::{AppModel, Notice, ThemePreference};
 use crate::routes::{self, Route};
 use crate::sidebar::IconRail;
 use crate::theme;
 use crate::title_bar::title_bar;
+use crate::views::downloads::DownloadsPanel;
 use crate::views::instance::InstanceView;
-use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyView, App, Context, Entity, FocusHandle, Focusable, KeyBinding, Render, Subscription,
@@ -64,6 +68,24 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// A short name for an error kind, shown after the message.
+fn error_kind_label(kind: lodestone_core::types::ErrorKind) -> &'static str {
+    use lodestone_core::types::ErrorKind;
+    match kind {
+        ErrorKind::Io => "disk",
+        ErrorKind::Network => "network",
+        ErrorKind::HashMismatch => "corrupt download",
+        ErrorKind::Parse => "bad data",
+        ErrorKind::NotFound => "not found",
+        ErrorKind::Auth => "account",
+        ErrorKind::Cancelled => "cancelled",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::Conflict => "busy",
+        ErrorKind::Process => "game process",
+        _ => "error",
+    }
+}
+
 struct Blank;
 
 impl Render for Blank {
@@ -74,11 +96,13 @@ impl Render for Blank {
 
 pub struct AppShell {
     model: Entity<AppModel>,
+    downloads: Entity<DownloadsPanel>,
     /// Sidebar views, built lazily and kept alive so scroll positions survive navigation.
     views: HashMap<&'static str, AnyView>,
     instance: Option<Entity<InstanceView>>,
     focus: FocusHandle,
     applied_theme: Option<ThemePreference>,
+    quit: quit::QuitState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,7 +110,7 @@ impl AppShell {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_in(&model, window, |this, _, window, cx| {
                 this.sync_theme(window, cx);
                 cx.notify();
@@ -105,13 +129,37 @@ impl AppShell {
             cx.on_focus_lost(window, |this, window, cx| {
                 window.focus(&this.focus, cx);
             }),
+            // Errors and other notices from the core become notifications.
+            cx.subscribe_in(&model, window, |_, _, notice: &Notice, window, cx| {
+                let note = match notice {
+                    Notice::Error {
+                        title,
+                        kind,
+                        message,
+                    } => Notification::error(format!("{message} ({})", error_kind_label(*kind)))
+                        .title(title.clone()),
+                    Notice::Info { title, message } => {
+                        Notification::info(message.clone()).title(title.clone())
+                    }
+                };
+                window.push_notification(note, cx);
+            }),
         ];
+        subscriptions.extend(quit::register(window, cx));
+        // Start mirroring the core (no-op on mock data).
+        model.update(cx, |model, cx| model.connect(cx));
+        let downloads = {
+            let model = model.clone();
+            cx.new(|cx| DownloadsPanel::new(model, cx))
+        };
         let mut shell = Self {
+            downloads,
             model,
             views: HashMap::new(),
             instance: None,
             focus,
             applied_theme: None,
+            quit: quit::QuitState::default(),
             _subscriptions: subscriptions,
         };
         shell.sync_theme(window, cx);
@@ -195,6 +243,9 @@ impl Render for AppShell {
                     cx.propagate();
                 }
             }))
+            .on_action(cx.listener(|this, _: &quit::Quit, window, cx| {
+                this.request_quit(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.model.update(cx, |m, cx| m.go(Route::Settings, cx));
             }))
@@ -207,7 +258,7 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &SwitchRoute7, _, cx| this.switch_to(7, cx)))
             .on_action(cx.listener(|this, _: &SwitchRoute8, _, cx| this.switch_to(8, cx)))
             .on_action(cx.listener(|this, _: &SwitchRoute9, _, cx| this.switch_to(9, cx)))
-            .child(title_bar(cx))
+            .child(title_bar(&self.model, &self.downloads, cx))
             .child(
                 h_flex()
                     .flex_1()

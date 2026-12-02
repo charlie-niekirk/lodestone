@@ -49,6 +49,11 @@ impl Render for Overview {
             InstanceState::Installing { progress } => {
                 format!("Installing ({:.0}%)", progress * 100.0)
             }
+            InstanceState::Launching { stage, progress } => match progress {
+                Some(p) => format!("{stage} ({:.0}%)", p * 100.0),
+                None => stage,
+            },
+            InstanceState::Stopping => "Stopping…".to_owned(),
         };
         let border = cx.theme().border;
         let surface = cx.theme().popover;

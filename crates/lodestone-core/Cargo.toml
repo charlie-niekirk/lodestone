@@ -8,8 +8,27 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `lodestone_core::testing`: a Core over a temp data dir seeded with fixtures (no network).
+test-support = ["dep:tempfile"]
+
 [dependencies]
+futures.workspace = true
+lodestone-auth.workspace = true
+lodestone-instance.workspace = true
+lodestone-java.workspace = true
+lodestone-launch.workspace = true
+lodestone-meta.workspace = true
+lodestone-net.workspace = true
+lodestone-store.workspace = true
 lodestone-types.workspace = true
+tempfile = { workspace = true, optional = true }
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

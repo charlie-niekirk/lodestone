@@ -1,64 +1,53 @@
-//! Headless commands: `versions`, `create`, `launch`.
+//! Headless commands: `versions`, `create`, `launch`, all through [`lodestone_core::Core`].
 
-use futures::StreamExt;
-use lodestone_auth::AccountManager;
-use lodestone_instance::{InstanceManager, NewInstance, effective_settings};
-use lodestone_launch::{
-    Hooks, Installed, LaunchDeps, build_launch, install, is_render_ready, plan_install, spawn,
+use lodestone_core::types::{
+    Error, InstanceId, JobId, Loader, McVersion, ProgressEvent, ProgressKind, Result,
 };
-use lodestone_net::HttpClient;
-use lodestone_store::DataDirs;
-use lodestone_types::{
-    AccountId, AccountKind, Error, InstanceId, LaunchIdentity, Loader, McVersion, Platform,
-    PlayerProfile, ProgressKind, ProgressSink, Result, Secret,
+use lodestone_core::{
+    Activity, Core, CoreEvent, JobState, KILL_GRACE, NewInstance, PlayOptions, is_render_ready,
 };
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How old the cached manifest may be before `versions`/`create` refetch it.
-const MANIFEST_MAX_AGE: Duration = Duration::from_secs(60 * 60);
-
-fn data_dirs() -> Result<DataDirs> {
-    let dirs = DataDirs::resolve()?;
-    dirs.ensure()?;
-    Ok(dirs)
-}
-
-pub async fn versions(snapshots: bool) -> Result<ExitCode> {
-    let dirs = data_dirs()?;
-    let deps = LaunchDeps::new(dirs, HttpClient::new()?);
-    let manifest = deps.versions().manifest(MANIFEST_MAX_AGE).await?;
-    for v in &manifest.versions {
-        let kind = v.kind.as_str();
-        if !snapshots && kind != "release" {
+pub async fn versions(core: Core, snapshots: bool) -> Result<ExitCode> {
+    let list = core.versions().list().await?;
+    for v in &list.versions {
+        if !snapshots && !v.is_release() {
             continue;
         }
-        let date = v.release_time.date();
-        println!("{:<24} {:<10} {date}", v.id.as_str(), kind);
+        println!(
+            "{:<24} {:<10} {}",
+            v.id.as_str(),
+            v.kind.as_str(),
+            v.release_date
+        );
     }
     Ok(ExitCode::SUCCESS)
 }
 
-pub async fn create(name: String, version: String, group: Option<String>) -> Result<ExitCode> {
-    let dirs = data_dirs()?;
-    let deps = LaunchDeps::new(dirs.clone(), HttpClient::new()?);
-    let manifest = deps.versions().manifest(MANIFEST_MAX_AGE).await?;
-    if manifest.find(&version).is_none() {
-        return Err(Error::NotFound(format!(
-            "Minecraft version `{version}` (see `lodestone versions --snapshots`)"
-        )));
-    }
-    let instance = InstanceManager::new(dirs)
+pub async fn create(
+    core: Core,
+    name: String,
+    version: String,
+    group: Option<String>,
+) -> Result<ExitCode> {
+    let instance = core
+        .instances()
         .create(NewInstance {
             name,
             group,
-            game_version: McVersion::new(version),
+            game_version: McVersion::new(&version),
             loader: Loader::Vanilla,
             loader_version: None,
             icon: None,
         })
-        .await?;
+        .await
+        .map_err(|e| match e {
+            Error::NotFound(what) => {
+                Error::NotFound(format!("{what} (see `lodestone versions --snapshots`)"))
+            }
+            e => e,
+        })?;
     println!("{}", instance.id);
     Ok(ExitCode::SUCCESS)
 }
@@ -71,235 +60,237 @@ pub struct LaunchArgs {
     pub timeout: Option<Duration>,
 }
 
-async fn identity(
-    dirs: &DataDirs,
-    http: &HttpClient,
-    dev_offline: Option<&str>,
-) -> Result<LaunchIdentity> {
-    let accounts = AccountManager::new(dirs.clone(), http.clone());
-    let account = match dev_offline {
-        #[cfg(debug_assertions)]
-        Some(name) => accounts.add_dev_offline(name).await?,
-        #[cfg(not(debug_assertions))]
-        Some(_) => {
-            return Err(Error::Unsupported(
-                "--dev-offline is only available in debug builds".into(),
-            ));
-        }
-        None => accounts.active().await?.ok_or_else(|| {
-            Error::Auth(
-                "no account selected: sign in from the launcher window \
-                 (or pass --dev-offline <name> in a debug build)"
-                    .into(),
-            )
-        })?,
-    };
-    accounts.launch_identity(&account.id).await
+/// Prints a job's progress to stderr: stages, messages, and a throttled files/bytes line.
+#[derive(Default)]
+struct ProgressPrinter {
+    last: Option<Instant>,
+    items: (u64, u64),
 }
 
-/// A stand-in identity for `--dry-run`: no account is read, created or refreshed.
-fn placeholder_identity(dev_offline: Option<&str>) -> LaunchIdentity {
-    let name = dev_offline.unwrap_or("Player");
-    let uuid = lodestone_auth::offline_uuid(name);
-    let id = AccountId::new(uuid.simple().to_string());
-    let (kind, user_type, token) = match dev_offline {
-        Some(_) => (AccountKind::DevOffline, "legacy", "0"),
-        None => (AccountKind::Microsoft, "msa", "<access token>"),
-    };
-    LaunchIdentity {
-        kind,
-        profile: PlayerProfile {
-            id,
-            uuid: uuid.hyphenated().to_string(),
-            name: name.to_owned(),
-            skin_url: None,
-        },
-        access_token: Secret::new(token),
-        user_type: user_type.to_owned(),
-        xuid: None,
-        client_id: None,
-    }
-}
-
-/// Prints install progress to stderr: stage names, then a throttled items/bytes line.
-fn progress_printer() -> ProgressSink {
-    struct State {
-        last: Option<Instant>,
-        items: (u64, u64),
-    }
-    let state = Arc::new(Mutex::new(State {
-        last: None,
-        items: (0, 0),
-    }));
-    ProgressSink::new(lodestone_types::JobId(1), move |event| {
-        let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-        match event.kind {
+impl ProgressPrinter {
+    fn print(&mut self, event: &ProgressEvent) {
+        match &event.kind {
             ProgressKind::Stage { name } => {
                 eprintln!("==> {name}");
-                s.last = None;
-                s.items = (0, 0);
+                self.last = None;
+                self.items = (0, 0);
             }
-            ProgressKind::Items { done, total } => s.items = (done, total),
+            ProgressKind::Items { done, total } => self.items = (*done, *total),
             ProgressKind::Bytes { done, total } => {
-                let due = s.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-                let finished = total.is_some_and(|t| done >= t) && s.items.0 >= s.items.1;
-                if (due || finished) && s.items.1 > 0 && (s.items.0 > 0 || done > 0) {
+                let due = self
+                    .last
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                let finished = total.is_some_and(|t| *done >= t) && self.items.0 >= self.items.1;
+                if (due || finished) && self.items.1 > 0 && (self.items.0 > 0 || *done > 0) {
                     let mb = |b: u64| b as f64 / 1_048_576.0;
                     let total = total.map(|t| format!("{:.1}", mb(t))).unwrap_or("?".into());
                     eprintln!(
                         "    {}/{} files, {:.1}/{} MiB",
-                        s.items.0,
-                        s.items.1,
-                        mb(done),
+                        self.items.0,
+                        self.items.1,
+                        mb(*done),
                         total
                     );
-                    s.last = Some(Instant::now());
+                    self.last = Some(Instant::now());
                 }
             }
             ProgressKind::Message { text } => eprintln!("    {text}"),
             ProgressKind::Warning { text } => eprintln!("    warning: {text}"),
             _ => {}
         }
-    })
+    }
 }
 
-pub async fn launch(args: LaunchArgs) -> Result<ExitCode> {
-    let dirs = data_dirs()?;
-    let instances = InstanceManager::new(dirs.clone());
-    let instance = instances.get(&InstanceId::new(&args.id)).await?;
-    if instance.config.loader != Loader::Vanilla {
-        return Err(Error::Unsupported(format!(
-            "{} instances cannot be launched yet (mod loaders arrive in Phase 2)",
-            instance.config.loader
-        )));
+enum Outcome {
+    RenderReady,
+    TimedOut,
+    Interrupted,
+}
+
+/// How long after a stop request `launch` waits for the game before giving up: the core
+/// SIGKILLs it after [`KILL_GRACE`], so this only trips if even that fails.
+const STOP_BACKSTOP: Duration = Duration::from_secs(KILL_GRACE.as_secs() + 15);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
-    let global = instances.load_global().await?;
-    let settings = effective_settings(&global, &instance.config.settings);
-    let http = HttpClient::new()?;
-    let deps = LaunchDeps::new(dirs.clone(), http.clone());
+}
 
-    let identity = if args.dry_run {
-        placeholder_identity(args.dev_offline.as_deref())
-    } else {
-        identity(&dirs, &http, args.dev_offline.as_deref()).await?
-    };
+/// Ask the game to stop (or cancel the install) and bound the wait for it.
+fn stop(
+    core: &Core,
+    id: &InstanceId,
+    job: JobId,
+    stopping: &mut Option<Outcome>,
+    why: Outcome,
+    deadline: &mut Option<tokio::time::Instant>,
+) {
+    *stopping = Some(why);
+    *deadline = Some(tokio::time::Instant::now() + STOP_BACKSTOP);
+    if core.launch().kill(id).is_err() {
+        // Not running (yet): cancel the launch job instead.
+        core.cancel(job);
+    }
+}
 
-    eprintln!(
-        "==> Resolving {} for {}",
-        instance.config.game_version, instance.id
-    );
-    let mut plan = plan_install(
-        &deps.versions(),
-        instance.config.game_version.as_str(),
-        &instance,
-        Platform::current(),
-    )
-    .await?;
-    plan.java_override = settings.java_path.clone();
-    eprintln!(
-        "    runs as {:?}/{:?} with Java {}{}",
-        plan.platform.os,
-        plan.platform.arch,
-        plan.java.major,
-        if plan.platform != Platform::current() {
-            " (Rosetta)"
-        } else {
-            ""
+/// After dropped events: if the launch job ended unseen, the exit code to return.
+fn settle_after_lag(
+    core: &Core,
+    id: &InstanceId,
+    job: JobId,
+    started: bool,
+) -> Result<Option<ExitCode>> {
+    if started || !matches!(core.launch().activity(id), Activity::Idle) {
+        return Ok(None);
+    }
+    match core.job(job).map(|j| j.state) {
+        Some(JobState::Failed { message, .. }) => Err(Error::other(message)),
+        Some(JobState::Cancelled) => {
+            eprintln!("==> Cancelled");
+            Ok(Some(ExitCode::from(130)))
         }
-    );
-
-    for lib in &plan.substituted {
-        eprintln!("    substituted {lib} (known crash on this platform)");
+        // The job finished, so the game started and has already exited again.
+        Some(JobState::Finished) => {
+            eprintln!("==> Game exited (its exit status was among the dropped events)");
+            Ok(Some(ExitCode::FAILURE))
+        }
+        _ => Ok(None),
     }
+}
 
+pub async fn launch(core: Core, args: LaunchArgs) -> Result<ExitCode> {
+    let id = InstanceId::new(&args.id);
     if args.dry_run {
-        let installed = Installed::assume(&plan, &dirs, Installed::placeholder_java(&plan));
-        let launch = build_launch(&installed, &instance, &settings, &identity)?;
-        println!("{}", launch.redacted());
+        let dry = core.launch().dry_run(&id, args.dev_offline).await?;
+        for note in &dry.notes {
+            eprintln!("    {note}");
+        }
+        println!("{}", dry.command);
         return Ok(ExitCode::SUCCESS);
     }
 
-    let installed = install(&plan, &deps, &progress_printer()).await?;
-    eprintln!(
-        "    Java {} ({:?}) at {}",
-        installed.java.version,
-        installed.java.arch,
-        installed.java.java.display()
-    );
-    let launch = build_launch(&installed, &instance, &settings, &identity)?;
-    eprintln!("==> Starting: {}", launch.redacted());
-    let hooks = Hooks::from_settings(&settings, &instance, &installed.java.java);
-    let mut game = spawn(&launch, &hooks).await?;
-    if let Err(err) = instances.touch_last_played(&instance.id).await {
-        tracing::warn!(%err, "could not record last played time");
-    }
+    // Subscribe first so nothing the job emits is missed.
+    let mut events = core.subscribe();
+    let job = core.launch().play_with(
+        &id,
+        PlayOptions {
+            dev_offline: args.dev_offline,
+        },
+    )?;
+    eprintln!("==> Launching {id}");
 
-    let mut logs = game.logs();
-    let deadline = args.timeout.map(|t| tokio::time::Instant::now() + t);
-    let sleep = async {
-        match deadline {
-            Some(d) => tokio::time::sleep_until(d).await,
-            None => std::future::pending().await,
+    // Every Ctrl-C, as a stream: the first stops the game (or cancels the install), a second
+    // one force-kills it. The game runs in its own process group, so Ctrl-C only reaches us.
+    let (interrupt_tx, mut interrupts) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let forward = tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if interrupt_tx.send(()).is_err() {
+                break;
+            }
         }
-    };
-    tokio::pin!(sleep);
+    });
+    let _forward = AbortOnDrop(forward);
 
-    enum Outcome {
-        RenderReady(String),
-        TimedOut,
-        Interrupted,
-        Exited,
-    }
-    let outcome = loop {
+    let mut printer = ProgressPrinter::default();
+    // Counted from when the game starts (after any install), like before.
+    let mut deadline: Option<tokio::time::Instant> = None;
+    let mut stopping: Option<Outcome> = None;
+    let mut started = false;
+
+    let exit = loop {
+        // Before a stop: the --timeout. After one: how long we wait for the game to go (the
+        // core escalates to SIGKILL after KILL_GRACE; this is only a backstop).
+        let timer = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            line = logs.next() => match line {
-                Some(line) => {
-                    println!("{}", line.display());
-                    if args.quit_after_render && is_render_ready(&line) {
-                        break Outcome::RenderReady(line.text().to_owned());
+            event = events.recv() => match event {
+                Some(CoreEvent::Progress(p)) if p.job == job => {
+                    printer.print(&p);
+                    match p.kind {
+                        ProgressKind::Failed { message, .. } => return Err(Error::other(message)),
+                        ProgressKind::Cancelled => {
+                            eprintln!("==> Cancelled");
+                            return Ok(ExitCode::from(130));
+                        }
+                        _ => {}
                     }
                 }
-                None => break Outcome::Exited,
+                Some(CoreEvent::GameStarted { instance }) if instance == id => {
+                    eprintln!("==> Game started");
+                    started = true;
+                    if stopping.is_none() {
+                        deadline = args.timeout.map(|t| tokio::time::Instant::now() + t);
+                    }
+                }
+                Some(CoreEvent::Log { instance, line }) if instance == id => {
+                    println!("{}", line.display());
+                    if args.quit_after_render && stopping.is_none() && is_render_ready(&line) {
+                        eprintln!("==> Render-ready: {:?}; stopping the game", line.text());
+                        stop(&core, &id, job, &mut stopping, Outcome::RenderReady, &mut deadline);
+                    }
+                }
+                Some(CoreEvent::GameExited { instance, exit }) if instance == id => break Some(exit),
+                Some(CoreEvent::Lagged { missed }) => {
+                    eprintln!("    warning: {missed} launcher events were dropped");
+                    // The end of the launch may have been among them: ask the core.
+                    if let Some(code) = settle_after_lag(&core, &id, job, started)? {
+                        return Ok(code);
+                    }
+                    if matches!(core.launch().activity(&id), Activity::Idle) && started {
+                        break None;
+                    }
+                }
+                Some(_) => {}
+                None => return Err(Error::other("the launcher core stopped")),
             },
-            () = &mut sleep => break Outcome::TimedOut,
-            // The game runs in its own process group, so Ctrl-C only reaches us: stop it.
-            _ = tokio::signal::ctrl_c() => break Outcome::Interrupted,
+            () = timer => {
+                if stopping.is_none() {
+                    eprintln!("==> Timed out; stopping the game");
+                    stop(&core, &id, job, &mut stopping, Outcome::TimedOut, &mut deadline);
+                } else {
+                    return Err(Error::Process(format!(
+                        "the game did not exit within {}s of being stopped",
+                        STOP_BACKSTOP.as_secs()
+                    )));
+                }
+            }
+            Some(()) = interrupts.recv() => {
+                if stopping.is_none() {
+                    eprintln!("==> Interrupted; stopping the game (Ctrl-C again to kill it)");
+                    stop(&core, &id, job, &mut stopping, Outcome::Interrupted, &mut deadline);
+                } else {
+                    eprintln!("==> Killing the game");
+                    stopping = Some(Outcome::Interrupted);
+                    // A second stop request force-kills (SIGKILL to the group).
+                    let _ = core.launch().kill(&id);
+                }
+            }
         }
     };
 
-    match outcome {
-        Outcome::RenderReady(text) => {
-            eprintln!("==> Render-ready: {text:?}; stopping the game");
-            game.kill()?;
-            let exit = game.wait().await?;
+    let Some(exit) = exit else {
+        eprintln!("==> Game exited (its exit status was among the dropped events)");
+        return Ok(match stopping {
+            Some(Outcome::RenderReady) => ExitCode::SUCCESS,
+            Some(Outcome::Interrupted) => ExitCode::from(130),
+            _ => ExitCode::FAILURE,
+        });
+    };
+    match stopping {
+        Some(Outcome::RenderReady) => {
             eprintln!("    stopped after {:.1}s", exit.duration.as_secs_f64());
             Ok(ExitCode::SUCCESS)
         }
-        Outcome::TimedOut => {
-            eprintln!("==> Timed out; stopping the game");
-            game.kill()?;
-            game.wait().await?;
-            Ok(ExitCode::FAILURE)
-        }
-        Outcome::Interrupted => {
-            eprintln!("==> Interrupted; stopping the game");
-            game.kill()?;
-            game.wait().await?;
-            Ok(ExitCode::from(130))
-        }
-        Outcome::Exited => {
-            // The output has ended; the timeout still bounds waiting for the exit (and the
-            // post-exit hook). Giving up drops the game, which kills what is left of it.
-            let exit = match deadline {
-                Some(d) => match tokio::time::timeout_at(d, game.wait()).await {
-                    Ok(exit) => exit?,
-                    Err(_) => {
-                        eprintln!("==> Timed out waiting for the game to exit; stopped it");
-                        return Ok(ExitCode::FAILURE);
-                    }
-                },
-                None => game.wait().await?,
-            };
+        Some(Outcome::TimedOut) => Ok(ExitCode::FAILURE),
+        Some(Outcome::Interrupted) => Ok(ExitCode::from(130)),
+        None => {
             eprintln!(
                 "==> Game exited (code {:?}, signal {:?}) after {:.1}s",
                 exit.code,

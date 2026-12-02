@@ -63,4 +63,25 @@ fn my_test(cx: &mut TestAppContext) {
 * Inputs from gpui-component get positional ids (`input-state`); scope to the surrounding
   setting item (`window.within("item-2").click("input-state", cx)`) rather than clicking by path.
 * Don't assert on keyboard shortcuts with a literal `cmd-`; CI runs Linux. Use `common::secondary`.
-* Tests must not touch the real data dir or network. The UI crate has no I/O, so this is free.
+* Tests must not touch the real data dir or network. The UI crate has no I/O, so mock-model
+  tests get this for free; core-backed tests use `lodestone_core::testing::TestCore` (below).
+
+## Core-backed tests (`tests/core.rs`)
+
+`TestCore::start()` starts an **offline** `Core` over a fresh temp dir with a trimmed Mojang
+version manifest cached; `tc.seed(name, version, group)` creates instances, `tc.emit(event)` /
+`tc.log(instance, line)` inject events. Core work runs on its own Tokio threads, so:
+
+* call `cx.executor().allow_parking()` before opening the window (the deterministic scheduler
+  otherwise rejects wakeups from other threads), and
+* poll with a `wait_until` loop: `advance_clock(20ms)` (the event pump waits a frame between
+  batches), `run_until_parked()`, `render`, check, short sleep — see `tests/core.rs`.
+
+Ids added by PR-108: `new-instance`, `new-instance-dialog`, `version-list`, `version-<id>`,
+`show-snapshots`, `create-instance`, `cancel-new-instance`, `new-instance-error`,
+`downloads` (title bar), `downloads-panel`, `job-<n>`, `cancel-job-<n>`, `status-<key>`,
+`log-list`, `log-row-<seq>`, `logs-empty`, `log-count`, `log-follow`, `log-copy`,
+`log-level-{debug,info,warn,error}`, `quit-dialog`, `quit-confirm`, `quit-cancel`.
+
+`tc.fake_game(&id, script)` (Unix) runs a shell script as the instance's game, watched like a
+real one; `lodestone_core::testing::STUBBORN_GAME` ignores SIGTERM.

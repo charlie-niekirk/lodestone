@@ -1,16 +1,23 @@
 //! View models the UI renders. **No I/O lives here.**
 //!
-//! `AppModel` is the single [`Entity`] every view observes. PR-108 replaces
-//! the mock data with values pulled from `lodestone-core`; the shapes below are
-//! what the views depend on, so keep them stable and additive.
+//! `AppModel` is the single [`Entity`](gpui_kit::Entity) every view observes. With a
+//! [`Core`](lodestone_core::Core) attached ([`AppModel::with_core`], see `live.rs`) it mirrors the
+//! backend from core events; without one it shows mock data. The shapes below are what the
+//! views depend on, so keep them stable and additive.
 
 use crate::routes::Route;
 use crate::views::instance::InstanceTab;
-use gpui_kit::{Context, EventEmitter};
-use lodestone_types::{InstanceId, Loader, McVersion};
+use gpui_kit::{Context, Entity, EventEmitter, Task};
+use lodestone_core::{Core, JobSnapshot};
+use lodestone_types::{ErrorKind, InstanceId, JobId, Loader, McVersion};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+mod live;
+pub mod logs;
 pub mod mock;
+
+pub use logs::{LogBuffer, LogRow, LogStore};
 
 /// Identifies one instance in the library. Same value as the on-disk directory name.
 pub type InstanceKey = InstanceId;
@@ -27,6 +34,31 @@ pub enum InstanceState {
         progress: f32,
     },
     Running,
+    /// Play was pressed: the launch job is in `stage`; `progress` (`0.0..=1.0`) is the
+    /// stage's, `None` while indeterminate.
+    Launching {
+        stage: String,
+        progress: Option<f32>,
+    },
+    /// Stop was pressed; waiting for the game to exit.
+    Stopping,
+}
+
+impl InstanceState {
+    /// Launching, installing or stopping: Play is unavailable.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            InstanceState::Installing { .. }
+                | InstanceState::Launching { .. }
+                | InstanceState::Stopping
+        )
+    }
+
+    /// The game is up (Stop is offered).
+    pub fn is_running(&self) -> bool {
+        matches!(self, InstanceState::Running)
+    }
 }
 
 /// One card in the library grid.
@@ -141,6 +173,20 @@ impl Default for SettingsModel {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteChanged(pub Route);
 
+/// Something the user should be told about; the shell shows it as a notification.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notice {
+    Error {
+        title: String,
+        kind: ErrorKind,
+        message: String,
+    },
+    Info {
+        title: String,
+        message: String,
+    },
+}
+
 /// Everything the shell renders.
 pub struct AppModel {
     library: Vec<LibraryItem>,
@@ -154,9 +200,21 @@ pub struct AppModel {
     pub now: UnixSeconds,
     route: Route,
     history: Vec<Route>,
+    /// The backend; `None` for mock data.
+    core: Option<Core>,
+    /// Jobs mirrored from core events, for the downloads popover.
+    jobs: BTreeMap<JobId, JobSnapshot>,
+    /// The running launch job of each instance.
+    launches: HashMap<InstanceKey, JobId>,
+    /// Live states from the core (launching, running, stopping); absent = idle.
+    live: HashMap<InstanceKey, InstanceState>,
+    logs: Option<Entity<LogStore>>,
+    _pump: Option<Task<()>>,
+    _refresh: Option<Task<()>>,
 }
 
 impl EventEmitter<RouteChanged> for AppModel {}
+impl EventEmitter<Notice> for AppModel {}
 
 impl AppModel {
     pub fn new(library: Vec<LibraryItem>, now: UnixSeconds) -> Self {
@@ -168,6 +226,13 @@ impl AppModel {
             now,
             route: Route::Library,
             history: Vec::new(),
+            core: None,
+            jobs: BTreeMap::new(),
+            launches: HashMap::new(),
+            live: HashMap::new(),
+            logs: None,
+            _pump: None,
+            _refresh: None,
         }
     }
 
@@ -206,14 +271,20 @@ impl AppModel {
         self.library_revision
     }
 
-    /// Replace the whole library (PR-108: initial load, refresh after create/delete).
-    pub fn set_library(&mut self, library: Vec<LibraryItem>, cx: &mut Context<Self>) {
+    /// Replace the whole library (initial load, refresh after create/delete). Live states
+    /// (launching, running) are kept.
+    pub fn set_library(&mut self, mut library: Vec<LibraryItem>, cx: &mut Context<Self>) {
+        for item in &mut library {
+            if let Some(state) = self.live.get(&item.key) {
+                item.state = state.clone();
+            }
+        }
         self.library = library;
         self.library_revision += 1;
         cx.notify();
     }
 
-    /// Edit one instance in place (PR-108: progress ticks, state changes, renames).
+    /// Edit one instance in place (progress ticks, state changes, renames).
     /// Cheap for progress/state updates: the layout revision only moves when a field
     /// the grid groups or sorts by actually changed.
     pub fn update_item(
@@ -295,7 +366,7 @@ impl AppModel {
         }
     }
 
-    /// Mock launch toggle until PR-108 wires the core: Idle ⇄ Running.
+    /// Mock launch toggle (no core attached): Idle ⇄ Running.
     pub fn toggle_running(&mut self, key: &InstanceKey, cx: &mut Context<Self>) {
         let next = match self.instance(key).map(|item| &item.state) {
             Some(InstanceState::Idle) => InstanceState::Running,

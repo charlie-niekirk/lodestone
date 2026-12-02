@@ -7,7 +7,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_kit::component::progress::Progress;
+use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, VirtualListScrollHandle,
     h_flex, v_flex, v_virtual_list,
@@ -240,15 +240,20 @@ impl LibraryView {
                         SortOrder::LastPlayed,
                     )),
             )
-            .child(
+            .child({
+                let live = self.model.read(cx).core().is_some();
+                let model = self.model.clone();
                 Button::new("new-instance")
                     .primary()
                     .small()
                     .icon(Icon::new(IconName::Plus))
                     .label("New instance")
-                    .tooltip("Creating instances arrives with the core integration")
-                    .disabled(true),
-            )
+                    .when(!live, |b| b.tooltip("Needs the launcher core (mock data)"))
+                    .disabled(!live)
+                    .on_click(move |_, window, cx| {
+                        crate::views::new_instance::open(&model, window, cx);
+                    })
+            })
             .into_any_element()
     }
 
@@ -307,8 +312,11 @@ impl LibraryView {
         };
         let key = item.key.clone();
         let model = self.model.clone();
-        let running = item.state == InstanceState::Running;
+        let running = item.state.is_running();
+        let launching = matches!(item.state, InstanceState::Launching { .. });
         let installing = matches!(item.state, InstanceState::Installing { .. });
+        // Stopping: the button becomes "Force stop" (a second stop request kills the game).
+        let stopping = item.state == InstanceState::Stopping;
 
         let status: AnyElement = match &item.state {
             InstanceState::Installing { progress } => h_flex()
@@ -325,6 +333,34 @@ impl LibraryView {
                         .text_color(muted)
                         .child(format!("Installing {:.0}%", progress * 100.0)),
                 )
+                .into_any_element(),
+            InstanceState::Launching { stage, progress } => h_flex()
+                .id(format!("status-{key}"))
+                .test_support()
+                .gap_2()
+                .items_center()
+                .min_w_0()
+                .child(
+                    ProgressCircle::new(format!("progress-{key}"))
+                        .value(progress.unwrap_or(0.) * 100.0)
+                        .loading(progress.is_none())
+                        .xsmall(),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .truncate()
+                        .child(match progress {
+                            Some(p) => format!("{stage} {:.0}%", p * 100.0),
+                            None => stage.clone(),
+                        }),
+                )
+                .into_any_element(),
+            InstanceState::Stopping => div()
+                .text_xs()
+                .text_color(muted)
+                .child("Stopping…")
                 .into_any_element(),
             InstanceState::Running => h_flex()
                 .gap_1p5()
@@ -344,18 +380,31 @@ impl LibraryView {
             let key = key.clone();
             Button::new(format!("play-{key}"))
                 .small()
-                .icon(Icon::new(if running {
+                .icon(Icon::new(if running || launching || stopping {
                     IconName::Square
                 } else {
                     IconName::Play
                 }))
-                .tooltip(if running { "Stop" } else { "Play" })
-                .map(|b| if running { b.danger() } else { b.primary() })
+                .tooltip(if running {
+                    "Stop"
+                } else if stopping {
+                    "Force stop"
+                } else if launching {
+                    "Cancel"
+                } else {
+                    "Play"
+                })
+                .map(|b| {
+                    if running || launching || stopping {
+                        b.danger()
+                    } else {
+                        b.primary()
+                    }
+                })
                 .disabled(installing)
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let key = key.clone();
-                    model.update(cx, |m, cx| m.toggle_running(&key, cx));
+                    model.update(cx, |m, cx| m.play_or_stop(&key, cx));
                 })
         };
 

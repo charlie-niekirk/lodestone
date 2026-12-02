@@ -141,8 +141,11 @@ impl Render for InstanceView {
             .iter()
             .position(|entry| entry.tab == active)
             .unwrap_or(0);
-        let running = item.state == InstanceState::Running;
+        let running = item.state.is_running();
+        let launching = matches!(item.state, InstanceState::Launching { .. });
         let installing = matches!(item.state, InstanceState::Installing { .. });
+        // Stopping: the button becomes "Force stop" (a second stop request kills the game).
+        let stopping = item.state == InstanceState::Stopping;
         let muted = cx.theme().muted_foreground;
         let model = self.model.clone();
         let key = self.key.clone();
@@ -214,17 +217,27 @@ impl Render for InstanceView {
                     )
                     .child(
                         Button::new("instance-play")
-                            .primary()
-                            .icon(Icon::new(if running {
+                            .icon(Icon::new(if running || launching || stopping {
                                 IconName::Square
                             } else {
                                 IconName::Play
                             }))
-                            .label(if running { "Stop" } else { "Play" })
+                            .label(match &item.state {
+                                InstanceState::Running => "Stop",
+                                InstanceState::Launching { .. } => "Cancel",
+                                InstanceState::Stopping => "Force stop",
+                                _ => "Play",
+                            })
+                            .map(|b| {
+                                if running || launching || stopping {
+                                    b.danger()
+                                } else {
+                                    b.primary()
+                                }
+                            })
                             .disabled(installing)
                             .on_click(move |_, _, cx| {
-                                let key = key.clone();
-                                model.update(cx, |m, cx| m.toggle_running(&key, cx));
+                                model.update(cx, |m, cx| m.play_or_stop(&key, cx));
                             }),
                     ),
             )

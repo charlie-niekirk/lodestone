@@ -1,19 +1,34 @@
 //! Custom title bar: leaves room for the macOS traffic lights (the
 //! `gpui-component` bar pads its left edge), a search placeholder in the middle
-//! and a downloads button on the right.
+//! and the downloads button (with its popover) on the right.
 
+use crate::model::AppModel;
+use crate::views::downloads::{DownloadsPanel, running_jobs};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, TitleBar, h_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, IntoElement, div, px};
+use gpui_kit::{Anchor, App, Entity, IntoElement, div, px};
 
-/// Id of the (placeholder) downloads button.
+/// Id of the downloads button.
 pub const DOWNLOADS_ID: &str = "downloads";
 
-pub fn title_bar(cx: &App) -> impl IntoElement {
+pub fn title_bar(
+    model: &Entity<AppModel>,
+    downloads: &Entity<DownloadsPanel>,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let (muted, border, surface) = (theme.muted_foreground, theme.border, theme.background);
+    let running = running_jobs(model.read(cx));
+    let panel = downloads.clone();
+    let button = Button::new(DOWNLOADS_ID)
+        .ghost()
+        .small()
+        .icon(Icon::new(IconName::Download))
+        .tooltip("Downloads")
+        .when(running > 0, |b| b.label(running.to_string()));
     TitleBar::new().child(
         h_flex()
             .w_full()
@@ -41,11 +56,10 @@ pub fn title_bar(cx: &App) -> impl IntoElement {
             )
             .child(
                 h_flex().flex_1().justify_end().child(
-                    Button::new(DOWNLOADS_ID)
-                        .ghost()
-                        .small()
-                        .icon(Icon::new(IconName::Download))
-                        .tooltip("Downloads"),
+                    Popover::new("downloads-popover")
+                        .anchor(Anchor::TopRight)
+                        .trigger(button)
+                        .content(move |_, _, _| panel.clone()),
                 ),
             ),
     )
