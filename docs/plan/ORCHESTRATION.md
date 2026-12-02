@@ -23,6 +23,11 @@ done by **worker** sessions, each checked by a fresh-context **reviewer**.
    `gh pr merge <n> --squash --delete-branch`, then immediately removes that worker's worktree and local
    branch (`git worktree remove --force <path> && git worktree prune && git branch -D pr/<id>-<slug>`) — each
    worktree carries a multi-GB `target/`. In-flight workers are told to rebase on `main`.
+5. CI and branch protection: only `pull_request`-event runs satisfy the required checks
+   (`check (macos-15)`, `check (ubuntu-24.04)`, `deny`). A manually dispatched run does not count. If a push
+   triggered no run, close and reopen the PR or push an empty commit. Protection reads the **latest** run
+   for each check, so a later cancelled or flaky run hides an earlier pass; re-run it with
+   `gh run rerun <id> --failed`. Use `gh pr update-branch --rebase` when the PR is BEHIND (strict mode).
 
 ### Worker starter prompt
 

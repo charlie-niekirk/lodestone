@@ -82,6 +82,9 @@ the process is `docs/plan/ORCHESTRATION.md`.
    `.github/pull_request_template.md` — state exactly what you verified and what you did not.
 4. Do **not** merge. The orchestrator reviews, may send findings back to you, and squash-merges.
 5. If `main` moves, rebase onto `origin/main` (not merge) and re-run `script/check.sh`.
+6. Only CI runs triggered by the PR (`pull_request` event) satisfy branch protection; don't use
+   `gh workflow run`. If your push triggered no run, push an empty commit. If a job fails on code
+   your PR doesn't touch, say so and re-run it with `gh run rerun <id> --failed`.
 
 ## Local toolchain notes
 
