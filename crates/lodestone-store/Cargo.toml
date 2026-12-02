@@ -1,0 +1,15 @@
+[package]
+name = "lodestone-store"
+description = "Data directories, atomic writes, content-addressed store and SQLite cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lodestone-types.workspace = true
+
+[lints]
+workspace = true

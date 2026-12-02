@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "app/lodestone"]
+default-members = ["crates/*", "app/lodestone"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.92"
+license = "GPL-3.0-only"
+repository = "https://github.com/charlie-niekirk/lodestone"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+lodestone-types = { path = "crates/lodestone-types" }
+lodestone-store = { path = "crates/lodestone-store" }
+lodestone-net = { path = "crates/lodestone-net" }
+lodestone-meta = { path = "crates/lodestone-meta" }
+lodestone-java = { path = "crates/lodestone-java" }
+lodestone-auth = { path = "crates/lodestone-auth" }
+lodestone-loaders = { path = "crates/lodestone-loaders" }
+lodestone-instance = { path = "crates/lodestone-instance" }
+lodestone-content = { path = "crates/lodestone-content" }
+lodestone-gamedata = { path = "crates/lodestone-gamedata" }
+lodestone-launch = { path = "crates/lodestone-launch" }
+lodestone-core = { path = "crates/lodestone-core" }
+lodestone-ui = { path = "crates/lodestone-ui" }
+
+# UI (pinned: GPUI Kit is pre-1.0; upgrades are their own PRs)
+gpui-kit = "=0.12.0"
+
+# Predictable shared dependencies. Versions resolved from crates.io on 2026-12-02.
+# Add new shared deps here (additive); crate-specific deps may live in the crate.
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+directories = "6.0.0"
+fs4 = "1.1.1"
+futures = "0.3.34"
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+keyring = "4.2.0"
+notify = "9.0.0"
+quick-xml = "0.42.0"
+reflink-copy = "0.1.33"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream", "gzip"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+url = { version = "2.5.9", features = ["serde"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+# Test-only
+insta = { version = "1.49.0", features = ["json"] }
+pretty_assertions = "1.4.1"
+wiremock = "0.6.5"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.cargo]
+# Shared deps are pre-declared in Phase 0 so parallel PRs don't fight over this file.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[profile.dev]
+# Keep debug builds snappy; GPUI is large.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

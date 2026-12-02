@@ -1,0 +1,11 @@
+/target/
+**/target/
+*.swp
+.DS_Store
+/.lodestone-dev/
+/dist/
+.env
+.env.*
+# Claude Code local settings and worktrees
+.claude/settings.local.json
+.claude/worktrees/

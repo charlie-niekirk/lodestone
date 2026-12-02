@@ -1,0 +1,15 @@
+[package]
+name = "lodestone-net"
+description = "HTTP client and download manager (hash verification, retries, per-host limits)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lodestone-types.workspace = true
+
+[lints]
+workspace = true

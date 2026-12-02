@@ -1,0 +1,15 @@
+[package]
+name = "lodestone-java"
+description = "Java runtime discovery, Mojang runtime download and Adoptium fallback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lodestone-types.workspace = true
+
+[lints]
+workspace = true
