@@ -147,13 +147,14 @@ fn lodestone_runtimes(dirs: &DataDirs) -> Vec<(PathBuf, JavaSource)> {
 /// Candidate binaries from the environment, in discovery order (before de-duplication).
 pub(crate) fn system_candidates(env: &DiscoverEnv) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
+    // Relative entries would resolve against whatever the working directory is.
     if let Some(jh) = &env.java_home
-        && !jh.is_empty()
+        && Path::new(jh).is_absolute()
     {
         out.push(Path::new(jh).join("bin").join(JAVA_EXE));
     }
     if let Some(path) = &env.path {
-        for dir in std::env::split_paths(path) {
+        for dir in std::env::split_paths(path).filter(|d| d.is_absolute()) {
             // macOS ships a `/usr/bin/java` shim that may pop an installer dialog instead
             // of running; the real JVMs it fronts are found through the directories below.
             if cfg!(target_os = "macos") && dir == Path::new("/usr/bin") {
@@ -181,12 +182,12 @@ pub(crate) fn system_candidates(env: &DiscoverEnv) -> Vec<PathBuf> {
 /// `" - <path>"` style output such as `    21.0.4 (arm64) "Eclipse Adoptium" - "OpenJDK 21" /Library/.../Home`.
 #[cfg(target_os = "macos")]
 async fn java_home_listing() -> Vec<PathBuf> {
-    let Ok(out) = tokio::process::Command::new("/usr/libexec/java_home")
+    let run = tokio::process::Command::new("/usr/libexec/java_home")
         .arg("-V")
         .stdin(std::process::Stdio::null())
-        .output()
-        .await
-    else {
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(10), run).await else {
         return Vec::new();
     };
     parse_java_home_listing(&String::from_utf8_lossy(&out.stderr))
@@ -304,6 +305,25 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn path_discovery_ignores_empty_and_relative_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let abs = tmp.path().join("bin");
+        let path = std::env::join_paths([
+            PathBuf::new(),
+            PathBuf::from("."),
+            PathBuf::from("relative/bin"),
+            abs.clone(),
+        ])
+        .unwrap();
+        let env = DiscoverEnv {
+            java_home: Some("relative-home".into()),
+            path: Some(path),
+            ..DiscoverEnv::default()
+        };
+        assert_eq!(system_candidates(&env), vec![abs.join("java")]);
     }
 
     #[tokio::test]

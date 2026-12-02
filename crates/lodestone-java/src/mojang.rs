@@ -8,9 +8,11 @@ use std::collections::{BTreeMap, HashMap};
 pub const MOJANG_RUNTIME_INDEX_URL: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
 /// `platform → component → [entry]` (the arrays are empty when a platform has no such runtime).
-#[derive(Debug, Clone, Default, Deserialize)]
+///
+/// Parsed leniently: an entry, component or platform Mojang adds in a shape we do not understand
+/// is skipped rather than failing selection for every other platform.
+#[derive(Debug, Clone, Default)]
 pub struct RuntimeIndex {
-    #[serde(flatten)]
     platforms: HashMap<String, HashMap<String, Vec<IndexEntry>>>,
 }
 
@@ -60,7 +62,43 @@ pub struct MojangSelection {
 
 impl RuntimeIndex {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes).map_err(|e| Error::parse("Mojang runtime index", e))
+        let root: serde_json::Value =
+            serde_json::from_slice(bytes).map_err(|e| Error::parse("Mojang runtime index", e))?;
+        let serde_json::Value::Object(root) = root else {
+            return Err(Error::parse(
+                "Mojang runtime index",
+                "expected a JSON object",
+            ));
+        };
+        let mut platforms = HashMap::new();
+        for (platform, components) in root {
+            let serde_json::Value::Object(components) = components else {
+                tracing::debug!("skipping malformed runtime platform {platform}");
+                continue;
+            };
+            let mut parsed = HashMap::new();
+            for (component, entries) in components {
+                let serde_json::Value::Array(entries) = entries else {
+                    tracing::debug!("skipping malformed runtime {platform}/{component}");
+                    continue;
+                };
+                let valid: Vec<IndexEntry> = entries
+                    .into_iter()
+                    .filter_map(|e| match serde_json::from_value(e) {
+                        Ok(entry) => Some(entry),
+                        Err(err) => {
+                            tracing::debug!(
+                                "skipping malformed entry {platform}/{component}: {err}"
+                            );
+                            None
+                        }
+                    })
+                    .collect();
+                parsed.insert(component, valid);
+            }
+            platforms.insert(platform, parsed);
+        }
+        Ok(Self { platforms })
     }
 
     fn entry(&self, platform: &str, component: &str) -> Option<&IndexEntry> {
@@ -207,6 +245,39 @@ mod tests {
         assert_eq!((s.platform, s.arch), ("mac-os-arm64", Arch::Aarch64));
         // Never fall back for the wrong direction: x86_64 hosts do not get ARM builds.
         assert!(idx.select(Os::Linux, Arch::Aarch64, "jre-legacy").is_none());
+    }
+
+    #[test]
+    fn malformed_parts_are_skipped_not_fatal() {
+        let entry = |v: &str| {
+            serde_json::json!({
+                "manifest": {"sha1": "aa", "size": 1, "url": "https://x/m.json"},
+                "version": {"name": v},
+            })
+        };
+        let doc = serde_json::json!({
+            "linux": {
+                // One bogus entry ahead of a good one, a non-array component, a good component.
+                "java-runtime-gamma": [{"manifest": "nope"}, entry("17")],
+                "jre-legacy": "surprise",
+                "java-runtime-delta": [entry("21")],
+            },
+            "bogus-platform": "a string",
+            "mac-os": {"jre-legacy": [{"version": {}}]},
+        });
+        let idx = RuntimeIndex::parse(doc.to_string().as_bytes()).unwrap();
+        let s = idx
+            .select(Os::Linux, Arch::X86_64, "java-runtime-gamma")
+            .unwrap();
+        assert_eq!(s.entry.version.name, "17");
+        assert!(
+            idx.select(Os::Linux, Arch::X86_64, "java-runtime-delta")
+                .is_some()
+        );
+        assert!(idx.select(Os::Linux, Arch::X86_64, "jre-legacy").is_none());
+        assert!(idx.select(Os::MacOs, Arch::X86_64, "jre-legacy").is_none());
+        assert!(RuntimeIndex::parse(b"[]").is_err());
+        assert!(RuntimeIndex::parse(b"not json").is_err());
     }
 
     #[test]

@@ -2,7 +2,9 @@
 
 use crate::adoptium;
 use crate::discover::find_java_binary;
-use crate::install::{Marker, Staging, materialize_manifest, read_marker, write_marker};
+use crate::install::{
+    DirLock, Marker, Staging, materialize_manifest, read_marker, sweep_leftovers, write_marker,
+};
 use crate::mojang::{
     MOJANG_RUNTIME_INDEX_URL, MojangSelection, RuntimeIndex, RuntimeManifest, component_for_major,
 };
@@ -14,6 +16,7 @@ use lodestone_types::{Arch, Error, HashAlgo, Hashes, Os, Platform, ProgressSink,
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// Where the manager fetches its metadata from (overridable for tests).
 #[derive(Debug, Clone)]
@@ -140,16 +143,16 @@ impl RuntimeManager {
         }
         let dest = self.adoptium_dir(major, arch);
         let component = format!("{}{major}", adoptium::DIR_PREFIX);
-        let _guard = self.lock(&dest).await;
+        let _held = self.lock_for_install(&dest).await?;
         if let Some(existing) = self
-            .valid_install(&dest, &release.version, arch, JavaSource::Adoptium)
-            .await
+            .current_install(&dest, &release.version, arch, JavaSource::Adoptium)
+            .await?
         {
             return Ok(existing);
         }
         progress.stage(format!("Downloading Java {major} (Temurin)"));
         // The archive lives in its own scratch directory so it never ends up in the install.
-        let work = self.staging()?;
+        let work = Staging::new(&dest)?;
         let archive = work.path().join("runtime.tar.gz");
         self.downloads
             .download_all(
@@ -163,7 +166,7 @@ impl RuntimeManager {
             )
             .await?;
         progress.stage(format!("Unpacking Java {major}"));
-        let staging = self.staging()?;
+        let staging = Staging::new(&dest)?;
         let target = staging.path().to_path_buf();
         tokio::task::spawn_blocking(move || adoptium::extract_tar_gz(&archive, &target))
             .await
@@ -223,49 +226,42 @@ impl RuntimeManager {
             .clone()
             .or_else(|| component_for_major(req.major).map(str::to_owned));
 
-        // 1. Already installed: no network needed.
-        if let Some(found) = self.find_installed(req, arch, component.as_deref()).await {
+        // 1. Already installed: no network needed. An installed runtime that fails to run is
+        // an error, never a reason to delete or replace it (it may be in use right now).
+        if let Some(found) = self.find_installed(req, arch, component.as_deref()).await? {
             return Ok(found);
         }
 
-        // 2. Mojang's own runtime for this exact architecture.
+        // 2. Mojang's own runtime for this exact architecture. Only "Mojang has no such build"
+        // moves on to Temurin; network, checksum and disk failures are reported as they are.
         let mut fallback: Option<MojangSelection> = None;
-        let mut errors: Vec<Error> = Vec::new();
+        let mut absent: Vec<Error> = Vec::new();
         if let Some(component) = &component {
-            match self.fetch_index().await {
-                Ok(index) => match index.select(self.host.os, arch, component) {
-                    Some(sel) if sel.arch == arch => {
-                        match self.install_selection(&sel, progress).await {
-                            Ok(i) if i.major >= req.major => return Ok(i),
-                            Ok(i) => {
-                                errors.push(Error::Unsupported(format!(
-                                    "Mojang's {component} is Java {}, but Java {} is required",
-                                    i.major, req.major
-                                )));
-                            }
-                            Err(e) => {
-                                tracing::warn!("Mojang runtime {component} failed: {e}");
-                                errors.push(e);
-                            }
-                        }
+            let index = self.fetch_index().await?;
+            match index.select(self.host.os, arch, component) {
+                Some(sel) if sel.arch == arch => {
+                    let i = self.install_selection(&sel, progress).await?;
+                    if i.major >= req.major {
+                        return Ok(i);
                     }
-                    Some(sel) => fallback = Some(sel),
-                    None => {}
-                },
-                Err(e) => {
-                    tracing::warn!("could not read the Mojang runtime index: {e}");
-                    errors.push(e);
+                    absent.push(Error::Unsupported(format!(
+                        "Mojang's {component} is Java {}, but Java {} is required",
+                        i.major, req.major
+                    )));
                 }
+                Some(sel) => fallback = Some(sel),
+                None => absent.push(no_mojang_runtime(component, self.host.os, arch)),
             }
         }
 
         // 3. Temurin.
         match self.install_adoptium(req.major, arch, progress).await {
             Ok(i) => return Ok(i),
-            Err(e) => {
-                tracing::warn!("Temurin {} for {arch:?} failed: {e}", req.major);
-                errors.push(e);
+            Err(e) if is_absent(&e) => {
+                tracing::debug!("no Temurin {} for {arch:?}: {e}", req.major);
+                absent.push(e);
             }
+            Err(e) => return Err(e),
         }
 
         // 4. Only an emulated Mojang build exists (Java 8 on Apple Silicon).
@@ -281,8 +277,7 @@ impl RuntimeManager {
             }
         }
 
-        // The first failure is the preferred path's (Mojang's), the most useful to report.
-        Err(errors.into_iter().next().unwrap_or_else(|| {
+        Err(absent.into_iter().next().unwrap_or_else(|| {
             Error::NotFound(format!(
                 "no Java {} runtime is available for {:?}/{arch:?}",
                 req.major, self.host.os
@@ -291,12 +286,13 @@ impl RuntimeManager {
     }
 
     /// A runtime already on disk that satisfies `req` for `arch`, probed to prove it runs.
+    /// `Err` if an installed runtime exists but does not run.
     async fn find_installed(
         &self,
         req: &JavaRequirement,
         arch: Arch,
         component: Option<&str>,
-    ) -> Option<JavaInstall> {
+    ) -> Result<Option<JavaInstall>> {
         let os = self.host.os;
         let mut dirs: Vec<(PathBuf, Arch, JavaSource)> = Vec::new();
         if let Some(component) = component
@@ -330,37 +326,59 @@ impl RuntimeManager {
             ));
         }
         for (dir, want_arch, source) in dirs {
-            if let Some(i) = self.probe_dir(&dir, want_arch, source).await
+            if !dir.is_dir() {
+                continue; // nothing there; avoid creating lock files for runtimes never installed
+            }
+            // Shared with installers: never probe a directory while it is being swapped.
+            let _held = self.lock(&dir).await?;
+            if let Found::Ready(i) = self.inspect(&dir, want_arch, source).await?
                 && i.major >= req.major
             {
-                return Some(i);
+                return Ok(Some(i));
             }
         }
-        None
+        Ok(None)
     }
 
-    /// Probe a complete (marker present) install directory; `None` if missing, broken or built
-    /// for another architecture.
-    async fn probe_dir(&self, dir: &Path, arch: Arch, source: JavaSource) -> Option<JavaInstall> {
-        read_marker(dir)?;
-        let java = find_java_binary(dir)?;
-        let mut install = probe(&java).await.ok()?;
-        (install.arch == arch).then(|| {
-            install.source = source;
-            install
-        })
+    /// Look at a install directory. A directory without a marker is not an install (absent or
+    /// interrupted); one with a marker that does not run is an error to surface, not to repair.
+    async fn inspect(&self, dir: &Path, arch: Arch, source: JavaSource) -> Result<Found> {
+        if read_marker(dir).is_none() {
+            return Ok(Found::Absent);
+        }
+        let broken = |why: String| {
+            Error::Process(format!(
+                "the installed Java runtime at {} is unusable ({why}); delete that folder to \
+                 reinstall it",
+                dir.display()
+            ))
+        };
+        let java = find_java_binary(dir).ok_or_else(|| broken("it contains no bin/java".into()))?;
+        let mut install = probe(&java).await.map_err(|e| broken(e.to_string()))?;
+        if install.arch != arch {
+            return Ok(Found::OtherArch);
+        }
+        install.source = source;
+        Ok(Found::Ready(install))
     }
 
-    /// Like [`probe_dir`](Self::probe_dir) but only when the marker records `version`.
-    async fn valid_install(
+    /// The install in `dir` if its marker records `version` (and it runs). `None` means "replace
+    /// it": absent, interrupted, a different version, or built for another architecture.
+    async fn current_install(
         &self,
         dir: &Path,
         version: &str,
         arch: Arch,
         source: JavaSource,
-    ) -> Option<JavaInstall> {
-        (read_marker(dir)?.version == version).then_some(())?;
-        self.probe_dir(dir, arch, source).await
+    ) -> Result<Option<JavaInstall>> {
+        match read_marker(dir) {
+            Some(m) if m.version == version => {}
+            _ => return Ok(None),
+        }
+        Ok(match self.inspect(dir, arch, source).await? {
+            Found::Ready(i) => Some(i),
+            _ => None,
+        })
     }
 
     async fn install_selection(
@@ -373,10 +391,10 @@ impl RuntimeManager {
         let source = JavaSource::Mojang {
             component: sel.component.clone(),
         };
-        let _guard = self.lock(&dest).await;
+        let _held = self.lock_for_install(&dest).await?;
         if let Some(existing) = self
-            .valid_install(&dest, &sel.entry.version.name, sel.arch, source.clone())
-            .await
+            .current_install(&dest, &sel.entry.version.name, sel.arch, source.clone())
+            .await?
         {
             return Ok(existing);
         }
@@ -392,7 +410,7 @@ impl RuntimeManager {
         )?;
         let manifest = RuntimeManifest::parse(&manifest_bytes)?;
 
-        let staging = self.staging()?;
+        let staging = Staging::new(&dest)?;
         materialize_manifest(&manifest, staging.path(), &self.downloads, progress).await?;
         let marker = Marker {
             source: "mojang".into(),
@@ -403,7 +421,8 @@ impl RuntimeManager {
         self.finish(staging, &dest, &marker, source, sel.arch).await
     }
 
-    /// Write the marker, move the staged runtime into `dest` and prove the result runs.
+    /// Write the marker, prove the staged runtime runs, move it into `dest`, and describe it.
+    /// Nothing at `dest` is touched unless the new runtime works; `dest` is never deleted here.
     async fn finish(
         &self,
         staging: Staging,
@@ -412,39 +431,34 @@ impl RuntimeManager {
         source: JavaSource,
         arch: Arch,
     ) -> Result<JavaInstall> {
-        let (marker, dest_owned) = (marker.clone(), dest.to_path_buf());
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            find_java_binary(staging.path()).ok_or_else(|| {
-                Error::NotFound("the downloaded runtime contains no bin/java".into())
-            })?;
-            write_marker(staging.path(), &marker)?;
-            staging.commit(&dest_owned)
-        })
-        .await
-        .map_err(|e| Error::other(format!("install task failed: {e}")))??;
+        let marker = marker.clone();
+        let staged = {
+            let root = staging.path().to_path_buf();
+            tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                let java = find_java_binary(&root).ok_or_else(|| {
+                    Error::NotFound("the downloaded runtime contains no bin/java".into())
+                })?;
+                write_marker(&root, &marker)?;
+                Ok(java)
+            })
+            .await
+            .map_err(|e| Error::other(format!("install task failed: {e}")))??
+        };
+        let probed = probe(&staged).await?;
+        if probed.arch != arch {
+            return Err(Error::Unsupported(format!(
+                "the downloaded runtime is built for {:?}, not {arch:?}",
+                probed.arch
+            )));
+        }
+        tokio::task::spawn_blocking(move || staging.commit())
+            .await
+            .map_err(|e| Error::other(format!("install task failed: {e}")))??;
         let java = find_java_binary(dest)
             .ok_or_else(|| Error::NotFound("the installed runtime contains no bin/java".into()))?;
-        let mut install = match probe(&java).await {
-            Ok(i) => i,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(dest);
-                return Err(e);
-            }
-        };
-        if install.arch != arch {
-            tracing::warn!(
-                "installed runtime reports {:?} but {arch:?} was expected",
-                install.arch
-            );
-        }
+        let mut install = probe(&java).await?;
         install.source = source;
         Ok(install)
-    }
-
-    fn staging(&self) -> Result<Staging> {
-        let root = self.dirs.java();
-        std::fs::create_dir_all(&root).map_err(|e| Error::io(&root, e))?;
-        Staging::new(&root)
     }
 
     async fn fetch_index(&self) -> Result<RuntimeIndex> {
@@ -452,12 +466,29 @@ impl RuntimeManager {
         RuntimeIndex::parse(&bytes)
     }
 
-    async fn lock(&self, dest: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    /// Exclusive access to one install directory: ordered within this process and held across
+    /// processes (a GUI and a CLI running at once) by a lock file.
+    async fn lock(&self, dest: &Path) -> Result<Held> {
         let lock = {
             let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
             locks.entry(dest.to_path_buf()).or_default().clone()
         };
-        lock.lock_owned().await
+        let process = lock.lock_owned().await;
+        let file = DirLock::acquire(dest).await?;
+        Ok(Held {
+            _process: process,
+            _file: file,
+        })
+    }
+
+    /// [`lock`](Self::lock), then clear scratch directories an interrupted install left behind.
+    async fn lock_for_install(&self, dest: &Path) -> Result<Held> {
+        let held = self.lock(dest).await?;
+        let dest = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || sweep_leftovers(&dest))
+            .await
+            .map_err(|e| Error::other(format!("sweep task failed: {e}")))?;
+        Ok(held)
     }
 
     /// x86_64 JVMs on Apple Silicon only run under Rosetta.
@@ -482,6 +513,25 @@ impl RuntimeManager {
     }
 }
 
+/// Held for the duration of a check or install of one directory.
+struct Held {
+    _process: tokio::sync::OwnedMutexGuard<()>,
+    _file: DirLock,
+}
+
+enum Found {
+    /// No complete install (missing, or interrupted before the marker was written).
+    Absent,
+    /// A complete install built for a different architecture.
+    OtherArch,
+    Ready(JavaInstall),
+}
+
+/// "The thing you asked for does not exist" as opposed to "fetching it failed".
+fn is_absent(e: &Error) -> bool {
+    matches!(e, Error::NotFound(_) | Error::Unsupported(_))
+}
+
 fn adoptium_platform(os: Os, arch: Arch) -> String {
     format!(
         "{}-{}",
@@ -497,16 +547,20 @@ fn no_mojang_runtime(component: &str, os: Os, arch: Arch) -> Error {
 }
 
 /// Whether an x86_64 binary can run here (macOS only; elsewhere there is nothing to check).
+/// A check that hangs counts as "not installed".
 async fn rosetta_installed() -> bool {
     if !cfg!(target_os = "macos") {
         return true;
     }
-    tokio::process::Command::new("/usr/bin/arch")
+    let run = tokio::process::Command::new("/usr/bin/arch")
         .args(["-x86_64", "/usr/bin/true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .is_ok_and(|s| s.success())
+        .kill_on_drop(true)
+        .status();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), run).await,
+        Ok(Ok(status)) if status.success()
+    )
 }

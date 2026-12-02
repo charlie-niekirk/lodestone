@@ -32,40 +32,125 @@ pub fn write_marker(dir: &Path, marker: &Marker) -> Result<()> {
     atomic_write(&dir.join(MARKER_FILE), &bytes)
 }
 
+/// `<parent>/.<platform>.lock`: the cross-process lock file for one install directory. It sits
+/// next to the install (dot-prefixed, so discovery ignores it) and is never deleted.
+fn lock_path(dest: &Path) -> Result<PathBuf> {
+    let (parent, name) = split_dest(dest)?;
+    Ok(parent.join(format!(".{name}.lock")))
+}
+
+fn split_dest(dest: &Path) -> Result<(&Path, String)> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::other("install directory has no parent"))?;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| Error::other("install directory has no name"))?
+        .to_string_lossy()
+        .into_owned();
+    Ok((parent, name))
+}
+
+/// An exclusive advisory lock on one install directory, held across processes (GUI, CLI, a
+/// second launcher) until dropped.
+#[derive(Debug)]
+pub struct DirLock {
+    _file: std::fs::File,
+}
+
+impl DirLock {
+    /// Wait for the lock without blocking the async runtime.
+    pub async fn acquire(dest: &Path) -> Result<Self> {
+        let path = lock_path(dest)?;
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(|e| Error::io(&path, e))?;
+            file.lock().map_err(|e| Error::io(&path, e))?;
+            Ok(Self { _file: file })
+        })
+        .await
+        .map_err(|e| Error::other(format!("lock task failed: {e}")))?
+    }
+}
+
+/// Remove scratch directories an earlier, interrupted install of *this* `dest` left behind
+/// (`.staging-<name>-*`, `.old-<name>-*`). Call only while holding the [`DirLock`] for `dest`;
+/// other installs in the same parent use other names and are untouched.
+pub fn sweep_leftovers(dest: &Path) {
+    let Ok((parent, name)) = split_dest(dest) else {
+        return;
+    };
+    let prefixes = [format!(".staging-{name}-"), format!(".old-{name}-")];
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if prefixes.iter().any(|p| file_name.starts_with(p.as_str())) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// A uniquely named scratch directory next to the final install location. Removed on drop
 /// unless it was moved into place with [`Staging::commit`], so failures and cancellation
 /// leave nothing behind (and concurrent installs never share files).
 pub struct Staging {
     path: PathBuf,
+    /// Final install directory this is staged for.
+    dest: PathBuf,
     armed: bool,
 }
 
 impl Staging {
-    pub fn new(java_root: &Path) -> Result<Self> {
-        let path = java_root.join(format!(".staging-{}", unique_suffix()));
+    pub fn new(dest: &Path) -> Result<Self> {
+        let (parent, name) = split_dest(dest)?;
+        let path = parent.join(format!(".staging-{name}-{}", unique_suffix()));
         std::fs::create_dir_all(&path).map_err(|e| Error::io(&path, e))?;
-        Ok(Self { path, armed: true })
+        Ok(Self {
+            path,
+            dest: dest.to_path_buf(),
+            armed: true,
+        })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Replace `dest` with this directory. An existing `dest` (an older or incomplete install)
-    /// is moved aside first and deleted afterwards, so `dest` is never half-written.
-    pub fn commit(mut self, dest: &Path) -> Result<()> {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
+    /// Replace the destination with this directory. An existing destination is moved aside
+    /// first and deleted only once the new one is in place; if moving the new one in fails,
+    /// the old one is put back.
+    pub fn commit(mut self) -> Result<()> {
+        let dest = self.dest.clone();
+        let (parent, name) = split_dest(&dest)?;
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
         let mut old = None;
-        if dest.exists() {
-            let aside = self
-                .path
-                .with_file_name(format!(".old-{}", unique_suffix()));
-            std::fs::rename(dest, &aside).map_err(|e| Error::io(dest, e))?;
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            let aside = parent.join(format!(".old-{name}-{}", unique_suffix()));
+            std::fs::rename(&dest, &aside).map_err(|e| Error::io(&dest, e))?;
             old = Some(aside);
         }
-        std::fs::rename(&self.path, dest).map_err(|e| Error::io(dest, e))?;
+        if let Err(e) = std::fs::rename(&self.path, &dest) {
+            if let Some(aside) = &old
+                && let Err(restore) = std::fs::rename(aside, &dest)
+            {
+                tracing::error!(
+                    "could not restore {} from {}: {restore}",
+                    dest.display(),
+                    aside.display()
+                );
+            }
+            return Err(Error::io(&dest, e));
+        }
         self.armed = false;
         if let Some(old) = old {
             let _ = std::fs::remove_dir_all(old);
@@ -272,26 +357,89 @@ mod tests {
     #[test]
     fn staging_is_removed_unless_committed() {
         let tmp = tempfile::tempdir().unwrap();
-        let s = Staging::new(tmp.path()).unwrap();
+        let dest = tmp.path().join("c/linux");
+        let s = Staging::new(&dest).unwrap();
         let p = s.path().to_path_buf();
         assert!(p.is_dir());
         drop(s);
         assert!(!p.exists());
 
-        let dest = tmp.path().join("c/linux");
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::write(dest.join("stale"), "x").unwrap();
-        let s = Staging::new(tmp.path()).unwrap();
+        let s = Staging::new(&dest).unwrap();
         std::fs::write(s.path().join("fresh"), "y").unwrap();
-        s.commit(&dest).unwrap();
+        s.commit().unwrap();
         assert!(dest.join("fresh").is_file());
         assert!(!dest.join("stale").exists());
-        // Nothing but the install is left behind.
-        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+        // Nothing but the install and its parent's lock-free layout is left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path().join("c"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        assert_eq!(leftovers, vec![std::ffi::OsString::from("c")]);
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("linux")]);
+    }
+
+    #[test]
+    fn a_failed_commit_puts_the_old_install_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("c/linux");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("old"), "keep me").unwrap();
+        let s = Staging::new(&dest).unwrap();
+        // Make the second rename fail: the staged directory vanishes.
+        std::fs::remove_dir_all(s.path()).unwrap();
+        assert!(s.commit().is_err());
+        assert_eq!(std::fs::read(dest.join("old")).unwrap(), b"keep me");
+        let names: Vec<String> = std::fs::read_dir(tmp.path().join("c"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["linux".to_owned()], "{names:?}");
+    }
+
+    #[test]
+    fn sweep_removes_only_this_destinations_leftovers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("c");
+        let dest = parent.join("linux");
+        for d in [
+            ".staging-linux-a",
+            ".old-linux-b",
+            ".staging-mac-os-c",
+            "linux",
+            "mac-os",
+        ] {
+            std::fs::create_dir_all(parent.join(d)).unwrap();
+        }
+        sweep_leftovers(&dest);
+        let mut names: Vec<String> = std::fs::read_dir(&parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".staging-mac-os-c", "linux", "mac-os"]);
+    }
+
+    #[tokio::test]
+    async fn dir_lock_excludes_other_holders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("c/linux");
+        let first = DirLock::acquire(&dest).await.unwrap();
+        // A second open file description (what another process would have) cannot lock it.
+        let other = std::fs::File::options()
+            .write(true)
+            .open(lock_path(&dest).unwrap())
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        // Blocking, not try_lock: another test thread forking a child can briefly keep the
+        // descriptor (and so the lock) alive until the child execs.
+        other.lock().unwrap();
     }
 }

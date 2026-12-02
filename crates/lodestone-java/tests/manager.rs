@@ -671,3 +671,251 @@ async fn nothing_available_reports_the_first_failure() {
         .unwrap_err();
     assert!(matches!(err, Error::NotFound(_)), "{err}");
 }
+
+/// Install `Runtime::linux("17.0.8", .., "v1")` as java-runtime-gamma and return the world.
+async fn world_with_gamma_installed() -> World {
+    let w = World::new().await;
+    w.mount_index(&[Offer {
+        platform: "linux",
+        component: "java-runtime-gamma",
+        version: "1",
+        runtime: Runtime::linux("17.0.8", "amd64", "v1"),
+    }])
+    .await;
+    w.manager(LINUX_X64)
+        .ensure(
+            &req(17, Some("java-runtime-gamma")),
+            Arch::X86_64,
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap();
+    w
+}
+
+#[tokio::test]
+async fn separate_managers_installing_the_same_runtime_install_it_once() {
+    // Two managers have separate in-process locks, like a GUI and a CLI process: only the
+    // lock file keeps them from both downloading and swapping the directory.
+    let w = World::new().await;
+    w.mount_index(&[Offer {
+        platform: "linux",
+        component: "java-runtime-gamma",
+        version: "1",
+        runtime: Runtime::linux("17.0.8", "amd64", "v1"),
+    }])
+    .await;
+    let (m1, m2, m3) = (
+        w.manager(LINUX_X64),
+        w.manager(LINUX_X64),
+        w.manager(LINUX_X64),
+    );
+    let r = req(17, Some("java-runtime-gamma"));
+    let sinks = [
+        ProgressSink::noop(),
+        ProgressSink::noop(),
+        ProgressSink::noop(),
+    ];
+    let (a, b, c) = tokio::join!(
+        m1.ensure(&r, Arch::X86_64, &sinks[0]),
+        m2.ensure(&r, Arch::X86_64, &sinks[1]),
+        m3.ensure(&r, Arch::X86_64, &sinks[2]),
+    );
+    let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+    assert!(matches!(a.source, JavaSource::Mojang { .. }));
+    assert_eq!(w.requests_to("/blob/").await, 4, "each file fetched once");
+    assert_eq!(
+        w.requests_to("/v3/").await,
+        0,
+        "nobody fell through to Temurin"
+    );
+    assert_no_scratch(&w);
+}
+
+#[tokio::test]
+async fn an_installed_runtime_that_fails_to_run_is_reported_not_replaced() {
+    let w = world_with_gamma_installed().await;
+    let root = w.dirs.java().join("java-runtime-gamma/linux");
+    std::fs::write(root.join("bin/java"), "#!/bin/sh\nexit 3\n").unwrap();
+    let requests = w.server.received_requests().await.unwrap().len();
+    let err = w
+        .manager(LINUX_X64)
+        .ensure(
+            &req(17, Some("java-runtime-gamma")),
+            Arch::X86_64,
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Process(m) if m.contains("delete that folder")),
+        "{err}"
+    );
+    // Nothing was downloaded, deleted or replaced.
+    assert_eq!(w.server.received_requests().await.unwrap().len(), requests);
+    assert_eq!(
+        std::fs::read(root.join("bin/java")).unwrap(),
+        b"#!/bin/sh\nexit 3\n"
+    );
+    assert_eq!(std::fs::read(root.join("lib/jvm.cfg")).unwrap(), b"v1");
+    assert_no_scratch(&w);
+}
+
+#[tokio::test]
+async fn a_new_runtime_that_does_not_run_never_replaces_a_working_one() {
+    let w = world_with_gamma_installed().await;
+    // Mojang now offers version 2 whose java is broken.
+    w.server.reset().await;
+    let mut bad = Runtime::linux("17.0.9", "amd64", "v2");
+    bad.files[0].1 = b"#!/bin/sh\nexit 3\n".to_vec();
+    w.mount_index(&[Offer {
+        platform: "linux",
+        component: "java-runtime-gamma",
+        version: "2",
+        runtime: bad,
+    }])
+    .await;
+    let err = w
+        .manager(LINUX_X64)
+        .install_mojang("java-runtime-gamma", Arch::X86_64, &ProgressSink::noop())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Process(_)), "{err}");
+    let root = w.dirs.java().join("java-runtime-gamma/linux");
+    assert_eq!(std::fs::read(root.join("lib/jvm.cfg")).unwrap(), b"v1");
+    assert_eq!(mode(&root.join("bin/java")), 0o755);
+    let still = lodestone_java::probe(&root.join("bin/java")).await.unwrap();
+    assert_eq!(still.version, "17.0.8");
+    assert_no_scratch(&w);
+}
+
+#[tokio::test]
+async fn leftover_scratch_directories_are_swept_before_installing() {
+    let w = World::new().await;
+    let component = w.dirs.java().join("java-runtime-gamma");
+    for d in [
+        ".staging-linux-dead",
+        ".old-linux-dead",
+        // Another platform's in-flight install must not be touched.
+        ".staging-mac-os-alive",
+    ] {
+        std::fs::create_dir_all(component.join(d)).unwrap();
+        std::fs::write(component.join(d).join("f"), "x").unwrap();
+    }
+    w.mount_index(&[Offer {
+        platform: "linux",
+        component: "java-runtime-gamma",
+        version: "1",
+        runtime: Runtime::linux("17.0.8", "amd64", "v1"),
+    }])
+    .await;
+    w.manager(LINUX_X64)
+        .ensure(
+            &req(17, Some("java-runtime-gamma")),
+            Arch::X86_64,
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap();
+    assert!(!component.join(".staging-linux-dead").exists());
+    assert!(!component.join(".old-linux-dead").exists());
+    assert!(component.join(".staging-mac-os-alive/f").exists());
+}
+
+#[tokio::test]
+async fn transient_mojang_failures_do_not_fall_through_to_temurin() {
+    // A 503 on the index.
+    let w = World::new().await;
+    Mock::given(wiremock::matchers::path("/index.json"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&w.server)
+        .await;
+    let err = w
+        .manager(LINUX_X64)
+        .ensure(
+            &req(17, Some("java-runtime-gamma")),
+            Arch::X86_64,
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Network {
+                status: Some(503),
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(w.requests_to("/v3/").await, 0);
+
+    // A file that fails its sha1.
+    let w = World::new().await;
+    w.mount_index(&[Offer {
+        platform: "linux",
+        component: "java-runtime-gamma",
+        version: "1",
+        runtime: Runtime::linux("17.0.8", "amd64", "v1"),
+    }])
+    .await;
+    Mock::given(wiremock::matchers::path(format!(
+        "/blob/{}",
+        sha1_hex(b"v1")
+    )))
+    .respond_with(ResponseTemplate::new(200).set_body_bytes(b"XX".to_vec()))
+    .with_priority(1)
+    .mount(&w.server)
+    .await;
+    let err = w
+        .manager(LINUX_X64)
+        .ensure(
+            &req(17, Some("java-runtime-gamma")),
+            Arch::X86_64,
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::HashMismatch { .. }), "{err}");
+    assert_eq!(w.requests_to("/v3/").await, 0);
+}
+
+#[tokio::test]
+async fn transient_temurin_failures_do_not_fall_back_to_the_emulated_build() {
+    let w = World::new().await;
+    w.mount_index(&[Offer {
+        platform: "mac-os",
+        component: "jre-legacy",
+        version: "8u74",
+        runtime: Runtime::mac("1.8.0_74", "x86_64", "legacy"),
+    }])
+    .await;
+    Mock::given(wiremock::matchers::path("/v3/assets/latest/8/hotspot"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(&w.server)
+        .await;
+    let err = w
+        .manager(MAC_ARM)
+        .with_rosetta_installed(true)
+        .ensure(
+            &req(8, Some("jre-legacy")),
+            Arch::Aarch64,
+            &ProgressSink::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Network {
+                status: Some(502),
+                ..
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(w.requests_to("/blob/").await, 0);
+}

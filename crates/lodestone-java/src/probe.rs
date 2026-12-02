@@ -10,6 +10,9 @@ use tokio::process::Command;
 /// How long a `java -XshowSettings` probe may take before it is killed.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How much of a probe's stderr is kept; the property list is a few KiB.
+const MAX_OUTPUT: u64 = 64 * 1024;
+
 /// One usable Java runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JavaInstall {
@@ -64,10 +67,15 @@ pub(crate) async fn probe_with_timeout(java: &Path, timeout: Duration) -> Result
         .ok_or_else(|| Error::other("java stderr was not captured"))?;
 
     let run = async {
-        // Read to the end first so a chatty JVM can never block on a full pipe.
+        // Keep a bounded prefix (the properties come first), but keep draining so a chatty JVM
+        // can never block on a full pipe.
         let mut out = Vec::new();
-        stderr
+        (&mut stderr)
+            .take(MAX_OUTPUT)
             .read_to_end(&mut out)
+            .await
+            .map_err(|e| Error::io(java, e))?;
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink())
             .await
             .map_err(|e| Error::io(java, e))?;
         let status = child.wait().await.map_err(|e| Error::io(java, e))?;
@@ -248,6 +256,23 @@ mod tests {
         assert_eq!(i.java, java);
         assert_eq!((i.major, i.arch), (17, Arch::X86_64));
         assert_eq!(i.source, JavaSource::System);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runaway_output_is_capped_but_still_drained() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let java = tmp.path().join("noisy");
+        // Properties first, then ~8 MiB of noise that would block the child if nobody read it.
+        std::fs::write(
+            &java,
+            "#!/bin/sh\nprintf '    java.home = /x\\n    java.version = 21\\n    os.arch = amd64\\n' >&2\nhead -c 8388608 /dev/zero | tr '\\0' 'a' >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let i = probe(&java).await.unwrap();
+        assert_eq!(i.major, 21);
     }
 
     #[cfg(unix)]

@@ -3,7 +3,6 @@
 use crate::install::{link_stays_inside, safe_relative};
 use lodestone_types::{Arch, Error, Hashes, Os, Result};
 use serde::Deserialize;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const ADOPTIUM_API_URL: &str = "https://api.adoptium.net";
@@ -160,10 +159,13 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
                 "hard link {} in a runtime archive",
                 rel.display()
             )));
+        } else if kind.is_pax_global_extensions() {
+            // Metadata only (comment/hash); carries no files.
         } else {
-            // PAX headers, long-name records and the like carry no files.
-            let mut sink = Vec::new();
-            let _ = entry.read_to_end(&mut sink);
+            return Err(Error::Unsupported(format!(
+                "{} in the runtime archive is a {kind:?} entry, which is not supported",
+                rel.display()
+            )));
         }
     }
     Ok(())
@@ -309,6 +311,37 @@ mod tests {
             Path::new("java")
         );
         assert!(!out.join("jdk-21+1-jre").exists());
+    }
+
+    #[test]
+    fn unsupported_entry_types_are_errors_not_skipped() {
+        for kind in [
+            tar::EntryType::Fifo,
+            tar::EntryType::Char,
+            tar::EntryType::GNUSparse,
+        ] {
+            let bytes = tar_gz(|b| {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(0);
+                h.set_mode(0o644);
+                h.set_entry_type(kind);
+                b.append_data(&mut h, "top/odd", std::io::empty()).unwrap();
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("a.tar.gz");
+            std::fs::write(&archive, bytes).unwrap();
+            let out = tmp.path().join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            let err = extract_tar_gz(&archive, &out).unwrap_err();
+            // (A bare sparse header is already rejected as malformed by the tar reader.)
+            let ok = match kind {
+                tar::EntryType::GNUSparse => {
+                    matches!(err, Error::Unsupported(_) | Error::Parse { .. })
+                }
+                _ => matches!(err, Error::Unsupported(_)),
+            };
+            assert!(ok, "{kind:?}: {err}");
+        }
     }
 
     #[cfg(unix)]
