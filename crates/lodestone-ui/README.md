@@ -41,8 +41,14 @@ pub const ROUTE: RouteEntry = RouteEntry {
 };
 
 // routes.rs
-pub static ROUTES: &[RouteEntry] = &[library::ROUTE, browse::ROUTE, downloads::ROUTE, settings::ROUTE];
-//                                                                     ^^^^^^^^^^^^^^^ one line
+#[rustfmt::skip]
+pub static ROUTES: &[RouteEntry] = &[
+    library::ROUTE,
+    browse::ROUTE,
+    downloads::ROUTE,   // ← your one line (also add `downloads` to the `use crate::views::{…}` import
+                        //   and `pub mod downloads;` to views/mod.rs)
+    settings::ROUTE,
+];
 ```
 
 The button, tooltip, active highlight and `⌘N` shortcut (N = position on the rail, main group
@@ -60,7 +66,14 @@ pub const TAB: InstanceTabEntry = InstanceTabEntry {
 };
 
 // views/instance/mod.rs
-pub static INSTANCE_TABS: &[InstanceTabEntry] = &[overview::TAB, content::TAB, logs::TAB, worlds::TAB, settings::TAB];
+#[rustfmt::skip]
+pub static INSTANCE_TABS: &[InstanceTabEntry] = &[
+    overview::TAB,
+    content::TAB,
+    logs::TAB,
+    worlds::TAB,        // ← your one line (plus `mod worlds;` next to the others)
+    settings::TAB,
+];
 ```
 
 `InstanceTab` is a string id, not an enum, so tabs never touch a shared type. The first entry is
@@ -73,11 +86,34 @@ Switching tabs rewrites the current `Route::Instance(key, tab)`; it does not gro
 // views/settings/<section>.rs  (or views/<feature>/)
 pub const SECTION: SettingsSection = SettingsSection {
     id: "accounts",
-    build: |model| SettingPage::new("Accounts").icon(Icon::new(IconName::User)).group(/* … */),
+    build: |model| {
+        let (read, write) = (model.clone(), model.clone());
+        SettingPage::new("Accounts")
+            .icon(Icon::new(IconName::User))
+            // A page needs at least one item in a group, or the sidebar hides it.
+            .group(SettingGroup::new().item(SettingItem::new(
+                "Close launcher on game start",
+                SettingField::switch(
+                    move |cx| read.read(cx).settings.close_on_launch,
+                    move |value, cx| {
+                        write.update(cx, |m, cx| {
+                            m.settings.close_on_launch = value;
+                            cx.notify();
+                        })
+                    },
+                ),
+            )))
+    },
 };
 
 // views/settings/mod.rs
-pub static SETTINGS_SECTIONS: &[SettingsSection] = &[general::SECTION, accounts::SECTION, java::SECTION, appearance::SECTION];
+#[rustfmt::skip]
+pub static SETTINGS_SECTIONS: &[SettingsSection] = &[
+    general::SECTION,
+    accounts::SECTION,  // ← your one line (plus `mod accounts;`)
+    java::SECTION,
+    appearance::SECTION,
+];
 ```
 
 Fields read and write `AppModel` through the captured `Entity<AppModel>`
@@ -89,6 +125,10 @@ Fields read and write `AppModel` through the captured `Entity<AppModel>`
   views `cx.observe` it. Add fields additively.
 * Virtualise every list/grid (`v_virtual_list`); never decode images or fetch URLs in views.
 * Give anything a test needs to find a stable id and `.test_support()` (see `TESTING.md`).
+* Keep each registry **one entry per line with a trailing comma** under `#[rustfmt::skip]`, so
+  parallel PRs add lines without conflicting. Tests must look pages and tabs up **by id**
+  (`common::tab_id`, `common::settings_page_id`, `common::shortcut_for`), never by position, so
+  inserting an entry anywhere never breaks them.
 * Keep `render` free of blocking work. No `std::fs` in this crate.
 
 ## Preview

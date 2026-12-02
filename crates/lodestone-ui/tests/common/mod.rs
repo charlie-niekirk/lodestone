@@ -16,7 +16,9 @@ use gpui_kit::{
 };
 use lodestone_ui::AppShell;
 use lodestone_ui::model::AppModel;
-use lodestone_ui::routes::Route;
+use lodestone_ui::routes::{self, Route};
+use lodestone_ui::views::instance::{INSTANCE_TABS, InstanceTab};
+use lodestone_ui::views::settings::SETTINGS_SECTIONS;
 
 /// Default test window; wide enough for three card columns.
 pub const WIDTH: f32 = 1200.;
@@ -30,6 +32,34 @@ pub fn secondary(key: &str) -> String {
         "ctrl"
     };
     format!("{modifier}-{key}")
+}
+
+/// The shortcut that reaches rail entry `section` (⌘N, N = its place on the rail).
+/// Looked up by id so inserting a registry entry doesn't break tests.
+pub fn shortcut_for(section: &str) -> String {
+    let n = routes::rail_order()
+        .position(|entry| entry.section == section)
+        .unwrap_or_else(|| panic!("no rail entry `{section}`"))
+        + 1;
+    secondary(&n.to_string())
+}
+
+/// Element id of `tab` inside the `"instance-tabs"` scope (gpui-component numbers tabs by position).
+pub fn tab_id(tab: InstanceTab) -> usize {
+    INSTANCE_TABS
+        .iter()
+        .position(|entry| entry.tab == tab)
+        .unwrap_or_else(|| panic!("no instance tab {tab:?}"))
+}
+
+/// Element id of a settings page's entry inside the `"settings-sidebar"` scope
+/// (gpui-component names it `<section>-<page index>`; ours have no headings, so section 0).
+pub fn settings_page_id(section_id: &str) -> String {
+    let ix = SETTINGS_SECTIONS
+        .iter()
+        .position(|section| section.id == section_id)
+        .unwrap_or_else(|| panic!("no settings section `{section_id}`"));
+    format!("0-{ix}")
 }
 
 pub struct Harness {

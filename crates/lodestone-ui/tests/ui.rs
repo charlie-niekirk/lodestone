@@ -3,8 +3,9 @@
 mod common;
 
 use gpui_kit::component::ActiveTheme;
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{TestAppContext, px, size};
+use lodestone_ui::model::mock::NOW;
 use lodestone_ui::model::{AppModel, InstanceState, SortOrder, mock};
 use lodestone_ui::routes::Route;
 use lodestone_ui::views::instance::InstanceTab;
@@ -126,7 +127,9 @@ fn instance_tabs_switch_in_place(cx: &mut TestAppContext) {
     h.render(cx);
 
     h.with_window(cx, |window, cx| {
-        window.within("instance-tabs").click(2usize, cx); // Overview, Content, Logs, …
+        window
+            .within("instance-tabs")
+            .click(common::tab_id(InstanceTab::LOGS), cx);
     });
     assert_eq!(
         h.route(cx),
@@ -162,9 +165,9 @@ fn sidebar_highlights_library_inside_an_instance(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn keyboard_shortcuts_switch_routes(cx: &mut TestAppContext) {
     let h = common::open(cx, AppModel::mock());
-    h.press(cx, &common::secondary("2"));
+    h.press(cx, &common::shortcut_for("browse"));
     assert_eq!(h.route(cx), Route::Browse);
-    h.press(cx, &common::secondary("1"));
+    h.press(cx, &common::shortcut_for("library"));
     assert_eq!(h.route(cx), Route::Library);
     h.press(cx, &common::secondary(","));
     assert_eq!(h.route(cx), Route::Settings);
@@ -221,7 +224,9 @@ fn theme_toggle_changes_the_active_theme(cx: &mut TestAppContext) {
     h.render(cx);
     // Appearance is the third settings page.
     h.with_window(cx, |window, cx| {
-        window.within("settings-sidebar").click("0-2", cx);
+        window
+            .within("settings-sidebar")
+            .click(common::settings_page_id("appearance"), cx);
     });
     h.render(cx);
     h.click(cx, "theme-dark");
@@ -233,4 +238,94 @@ fn theme_toggle_changes_the_active_theme(cx: &mut TestAppContext) {
 
     h.click(cx, "theme-light");
     assert!(!h.is_dark(cx));
+}
+
+#[gpui_kit::test]
+fn shortcuts_survive_the_focused_input_leaving_the_tree(cx: &mut TestAppContext) {
+    let h = common::open(cx, AppModel::mock());
+    h.click(cx, "nav-settings");
+    h.render(cx);
+    h.with_window(cx, |window, cx| {
+        window
+            .within("settings-sidebar")
+            .click(common::settings_page_id("java"), cx);
+    });
+    h.render(cx);
+
+    // Focus the "JVM arguments" text input.
+    h.with_window(cx, |window, cx| {
+        // The input's own id is positional, so scope to its setting item.
+        window.within("item-2").click("input-state", cx);
+        assert_eq!(window.find_by_label("JVM arguments").focused(), Some(true));
+    });
+
+    // ⌘1 leaves Settings, so the focused input is removed from the tree …
+    h.press(cx, &common::shortcut_for("library"));
+    assert_eq!(h.route(cx), Route::Library);
+    h.render(cx);
+
+    // … and every shortcut must still work afterwards.
+    h.press(cx, &common::secondary(","));
+    assert_eq!(h.route(cx), Route::Settings);
+    h.press(cx, &common::shortcut_for("browse"));
+    assert_eq!(h.route(cx), Route::Browse);
+    h.press(cx, &common::shortcut_for("library"));
+    h.render(cx);
+    h.click(cx, card("better-minecraft"));
+    h.render(cx);
+    h.press(cx, "escape");
+    assert_eq!(h.route(cx), Route::Library);
+}
+
+#[gpui_kit::test]
+fn missing_icon_falls_back_to_the_letter_tile(cx: &mut TestAppContext) {
+    let item = mock::library()
+        .into_iter()
+        .find(|i| i.name == mock::MISSING_ICON_NAME)
+        .expect("mock has an item with a missing icon");
+    assert_eq!(
+        item.icon.as_deref(),
+        Some(std::path::Path::new(mock::MISSING_ICON))
+    );
+    let key = item.key.to_string();
+    let h = common::open(cx, AppModel::new(vec![item], NOW));
+    // Let the (failing) image load finish.
+    cx.run_until_parked();
+    h.render(cx);
+    assert!(h.exists(cx, format!("card-{key}")));
+    assert!(
+        h.exists(cx, format!("tile-{key}")),
+        "a failed image must render the letter tile, not an empty box"
+    );
+}
+
+#[gpui_kit::test]
+fn unknown_tab_falls_back_to_overview(cx: &mut TestAppContext) {
+    let route = Route::Instance("better-minecraft".into(), InstanceTab("no-such-tab"));
+    let h = common::open(cx, AppModel::mock().with_route(route));
+    assert!(h.exists(cx, "overview"), "body falls back to the first tab");
+    // The highlight falls back the same way: the first tab is selected.
+    h.with_window(cx, |window, _| {
+        let first = window
+            .within("instance-tabs")
+            .find(common::tab_id(InstanceTab::OVERVIEW));
+        assert_eq!(first.selected(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+fn unknown_instance_shows_not_found(cx: &mut TestAppContext) {
+    let route = Route::Instance("ghost".into(), InstanceTab::OVERVIEW);
+    let h = common::open(cx, AppModel::mock().with_route(route));
+    assert!(h.exists(cx, "instance-missing"));
+    assert!(!h.exists(cx, "instance-detail"));
+    h.press(cx, "escape");
+    assert_eq!(h.route(cx), Route::Library);
+}
+
+#[gpui_kit::test]
+fn shortcut_reaches_the_footer_route(cx: &mut TestAppContext) {
+    let h = common::open(cx, AppModel::mock());
+    h.press(cx, &common::shortcut_for("settings"));
+    assert_eq!(h.route(cx), Route::Settings);
 }

@@ -2,12 +2,14 @@
 
 use crate::model::AppModel;
 use crate::routes::{self, Placement, RouteEntry};
-use crate::views::library::RAIL_WIDTH;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Entity, SharedString, Window, div, px};
+
+/// Width of the icon rail.
+pub const RAIL_WIDTH: f32 = 56.;
 
 /// Element id of a rail button; tests click these.
 pub fn nav_id(section: &str) -> SharedString {

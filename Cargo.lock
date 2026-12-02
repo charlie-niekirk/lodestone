@@ -4568,6 +4568,7 @@ dependencies = [
  "gpui-kit",
  "lodestone-types",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

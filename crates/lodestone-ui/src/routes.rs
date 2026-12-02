@@ -76,7 +76,14 @@ pub struct RouteEntry {
 
 /// **Sidebar route registry.** One line per feature, in sidebar order
 /// (`⌘1` is the first entry, `⌘2` the second, …).
-pub static ROUTES: &[RouteEntry] = &[library::ROUTE, browse::ROUTE, settings::ROUTE];
+// One entry per line with a trailing comma, so parallel PRs append lines without
+// conflicting; `rustfmt::skip` stops rustfmt from collapsing the list.
+#[rustfmt::skip]
+pub static ROUTES: &[RouteEntry] = &[
+    library::ROUTE,
+    browse::ROUTE,
+    settings::ROUTE,
+];
 
 /// The registered entry that owns `section`.
 pub fn entry(section: &str) -> Option<&'static RouteEntry> {

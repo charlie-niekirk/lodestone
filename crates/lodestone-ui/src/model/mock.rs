@@ -9,6 +9,11 @@ pub const NOW: UnixSeconds = 1_796_212_800;
 const DAY: i64 = 86_400;
 
 /// (name, version, loader, group, days since last played — `None` = never)
+/// The mock instance whose `icon` points at [`MISSING_ICON`].
+pub const MISSING_ICON_NAME: &str = "Skin Showcase";
+/// A path that does not exist, so the image fails to load.
+pub const MISSING_ICON: &str = "/nonexistent/lodestone-mock-icon.png";
+
 type MockRow = (
     &'static str,
     &'static str,
@@ -291,6 +296,10 @@ pub fn library() -> Vec<LibraryItem> {
             let mut item = LibraryItem::new(slug(name), name, version, loader);
             item.group = group.map(str::to_owned);
             item.last_played = days.map(|d| NOW - d * DAY - 3_600);
+            // A thumbnail that never loads, to exercise the letter-tile fallback.
+            if name == MISSING_ICON_NAME {
+                item.icon = Some(MISSING_ICON.into());
+            }
             item.state = match name {
                 "Vanilla Survival" => InstanceState::Running,
                 "Fresh Install" => InstanceState::Installing { progress: 0.42 },

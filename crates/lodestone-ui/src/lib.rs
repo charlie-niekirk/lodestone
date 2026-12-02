@@ -67,7 +67,12 @@ pub fn run_with(model: AppModel) {
         .run(move |cx| {
             init(cx);
             let options = window_options(cx);
-            open_window(model, options, cx).expect("failed to open the main window");
-            cx.activate(true);
+            match open_window(model, options, cx) {
+                Ok(_) => cx.activate(true),
+                Err(error) => {
+                    tracing::error!(%error, "failed to open the main window");
+                    cx.quit();
+                }
+            }
         });
 }

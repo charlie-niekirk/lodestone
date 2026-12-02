@@ -4,7 +4,9 @@ use crate::model::LibraryItem;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme, Icon, StyledExt, empty::*, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Pixels, Window, div, hsla, img};
+use gpui_kit::{
+    AnyElement, App, Pixels, SharedString, TestSupportExt as _, Window, div, hsla, img,
+};
 
 /// FNV-1a, so a given key always gets the same tile colour.
 fn hash(text: &str) -> u32 {
@@ -13,27 +15,22 @@ fn hash(text: &str) -> u32 {
     })
 }
 
-/// The instance thumbnail: the on-disk image the core produced, or a generated
-/// letter tile. Never loads URLs.
-pub fn instance_tile(item: &LibraryItem, size: Pixels, cx: &App) -> AnyElement {
-    let base = div()
-        .size(size)
-        .flex_shrink_0()
-        .rounded_lg()
-        .overflow_hidden();
-    if let Some(path) = &item.icon {
-        return base.child(img(path.clone()).size_full()).into_any_element();
-    }
-    let hue = (hash(item.key.as_str()) % 360) as f32 / 360.0;
-    let dark = cx.theme().is_dark();
+/// The generated letter tile: first letter of the name on a colour derived from the key.
+fn letter_tile(key: &str, name: &str, size: Pixels, dark: bool) -> AnyElement {
+    let hue = (hash(key) % 360) as f32 / 360.0;
     let bg = hsla(hue, 0.45, if dark { 0.32 } else { 0.52 }, 1.0);
-    let letter = item
-        .name
+    let letter = name
         .chars()
         .find(|c| c.is_alphanumeric())
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_else(|| "?".into());
-    base.flex()
+    div()
+        .id(SharedString::from(format!("tile-{key}")))
+        .test_support()
+        .size(size)
+        .flex_shrink_0()
+        .rounded_lg()
+        .flex()
         .items_center()
         .justify_center()
         .bg(bg)
@@ -41,6 +38,32 @@ pub fn instance_tile(item: &LibraryItem, size: Pixels, cx: &App) -> AnyElement {
         .font_semibold()
         .text_size(size * 0.45)
         .child(letter)
+        .into_any_element()
+}
+
+/// The instance thumbnail: the on-disk image the core produced, or a generated
+/// letter tile. Never loads URLs. A missing or corrupt image (and the moment while
+/// it loads) shows the letter tile instead of an empty box.
+pub fn instance_tile(item: &LibraryItem, size: Pixels, cx: &App) -> AnyElement {
+    let dark = cx.theme().is_dark();
+    let Some(path) = &item.icon else {
+        return letter_tile(item.key.as_str(), &item.name, size, dark);
+    };
+    let fallback = {
+        let (key, name) = (item.key.to_string(), item.name.clone());
+        move || letter_tile(&key, &name, size, dark)
+    };
+    div()
+        .size(size)
+        .flex_shrink_0()
+        .rounded_lg()
+        .overflow_hidden()
+        .child(
+            img(path.clone())
+                .size_full()
+                .with_loading(fallback.clone())
+                .with_fallback(fallback),
+        )
         .into_any_element()
 }
 

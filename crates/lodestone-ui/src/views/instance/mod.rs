@@ -47,8 +47,15 @@ pub struct InstanceTabEntry {
 
 /// **Instance tab registry.** One line per tab, in display order. The first
 /// entry is where an instance opens.
-pub static INSTANCE_TABS: &[InstanceTabEntry] =
-    &[overview::TAB, content::TAB, logs::TAB, settings::TAB];
+// One entry per line with a trailing comma, so parallel PRs append lines without
+// conflicting; `rustfmt::skip` stops rustfmt from collapsing the list.
+#[rustfmt::skip]
+pub static INSTANCE_TABS: &[InstanceTabEntry] = &[
+    overview::TAB,
+    content::TAB,
+    logs::TAB,
+    settings::TAB,
+];
 
 pub fn tab_entry(tab: InstanceTab) -> Option<&'static InstanceTabEntry> {
     INSTANCE_TABS.iter().find(|entry| entry.tab == tab)
@@ -79,8 +86,14 @@ impl InstanceView {
 
     fn active_tab(&self, cx: &App) -> InstanceTab {
         match self.model.read(cx).route() {
-            crate::routes::Route::Instance(key, tab) if key == &self.key => *tab,
-            _ => InstanceTab::OVERVIEW,
+            // An id no registry entry owns (a tab removed or never registered) falls
+            // back to the first tab, for the highlight *and* the body.
+            crate::routes::Route::Instance(key, tab)
+                if key == &self.key && tab_entry(*tab).is_some() =>
+            {
+                *tab
+            }
+            _ => INSTANCE_TABS[0].tab,
         }
     }
 
@@ -109,14 +122,18 @@ impl Render for InstanceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let item = self.model.read(cx).instance(&self.key).cloned();
         let Some(item) = item else {
-            return empty_state(
-                IconName::Library,
-                "Instance not found",
-                "It may have been deleted. Press Esc to go back.",
-                window,
-                cx,
-            )
-            .into_any_element();
+            return div()
+                .id("instance-missing")
+                .test_support()
+                .size_full()
+                .child(empty_state(
+                    IconName::Library,
+                    "Instance not found",
+                    "It may have been deleted. Press Esc to go back.",
+                    window,
+                    cx,
+                ))
+                .into_any_element();
         };
 
         let active = self.active_tab(cx);

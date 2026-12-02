@@ -141,9 +141,10 @@ pub fn resolve(preference: ThemePreference, system: WindowAppearance) -> ThemeMo
     }
 }
 
-/// Make `preference` the active theme (reading the OS appearance for `System`).
-pub fn apply(preference: ThemePreference, cx: &mut App) {
-    let mode = resolve(preference, cx.window_appearance());
+/// Make `preference` the active theme. `system` is the window's current appearance
+/// (`window.appearance()`), used only for [`ThemePreference::System`].
+pub fn apply(preference: ThemePreference, system: WindowAppearance, cx: &mut App) {
+    let mode = resolve(preference, system);
     Theme::change(mode, None, cx);
 }
 

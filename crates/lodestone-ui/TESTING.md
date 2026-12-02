@@ -38,6 +38,9 @@ fn my_test(cx: &mut TestAppContext) {
 | `h.with_window(cx, \|window, cx\| …)` | escape hatch: `window.within("scope").click(..)`, `find(..).bounds()` … |
 | `h.model` / `h.shell` | the `Entity<AppModel>` / `Entity<AppShell>` for direct assertions |
 | `common::secondary("k")` | the platform's primary shortcut modifier chord |
+| `common::shortcut_for("settings")` | the `⌘N` chord of a rail entry, looked up by section id |
+| `common::tab_id(InstanceTab::LOGS)` | element id of an instance tab inside `"instance-tabs"` |
+| `common::settings_page_id("java")` | element id of a settings page inside `"settings-sidebar"` |
 
 ## Making elements findable
 
@@ -55,5 +58,9 @@ fn my_test(cx: &mut TestAppContext) {
   expect all 40 mock cards.
 * `AppModel` navigation methods emit `RouteChanged` and notify; after state changes made
   outside a click, call `h.render(cx)` before querying the window.
+* Never address a settings page, instance tab or rail entry by position ("the third page");
+  use the helpers above so new registry entries can't break your test.
+* Inputs from gpui-component get positional ids (`input-state`); scope to the surrounding
+  setting item (`window.within("item-2").click("input-state", cx)`) rather than clicking by path.
 * Don't assert on keyboard shortcuts with a literal `cmd-`; CI runs Linux. Use `common::secondary`.
 * Tests must not touch the real data dir or network. The UI crate has no I/O, so this is free.

@@ -14,7 +14,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Pixels, Render, Size, Subscription, Window, div, px, size,
+    AnyElement, App, Context, Entity, Pixels, Render, Size, Subscription, Window, container_query,
+    div, px, size,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -30,8 +31,6 @@ pub const ROUTE: RouteEntry = RouteEntry {
     build: |model, _, cx| cx.new(|cx| LibraryView::new(model.clone(), cx)).into(),
 };
 
-/// Width of the icon rail; the grid subtracts it from the viewport.
-pub const RAIL_WIDTH: f32 = 56.;
 const PAGE_PADDING: f32 = 24.;
 const GAP: f32 = 12.;
 const CARD_MIN_WIDTH: f32 = 300.;
@@ -75,17 +74,13 @@ impl Layout {
         let mut rows = Vec::new();
         for (group, mut ixs) in ordered {
             match sort {
-                SortOrder::Name => ixs.sort_by_key(|&i| library[i].name.to_lowercase()),
-                SortOrder::LastPlayed => ixs.sort_by(|&a, &b| {
-                    library[b]
-                        .last_played
-                        .cmp(&library[a].last_played)
-                        .then_with(|| {
-                            library[a]
-                                .name
-                                .to_lowercase()
-                                .cmp(&library[b].name.to_lowercase())
-                        })
+                SortOrder::Name => ixs.sort_by_cached_key(|&i| library[i].name.to_lowercase()),
+                // Most recent first, never-played last, ties by name.
+                SortOrder::LastPlayed => ixs.sort_by_cached_key(|&i| {
+                    (
+                        std::cmp::Reverse(library[i].last_played),
+                        library[i].name.to_lowercase(),
+                    )
                 }),
             }
             if grouped {
@@ -112,9 +107,22 @@ impl Layout {
     }
 }
 
+/// What the cached [`Layout`] was computed from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CacheKey {
+    revision: u64,
+    sort: SortOrder,
+    columns: usize,
+    width: u32,
+}
+
 pub struct LibraryView {
     model: Entity<AppModel>,
-    layout: Layout,
+    /// Grouped/sorted/chunked rows; recomputed only when [`CacheKey`] changes, so
+    /// frequent progress updates from the core never regroup the grid.
+    layout: Rc<Layout>,
+    sizes: Rc<Vec<Size<Pixels>>>,
+    cache_key: Option<CacheKey>,
     scroll: VirtualListScrollHandle,
     _model_subscription: Subscription,
 }
@@ -124,10 +132,57 @@ impl LibraryView {
         let subscription = cx.observe(&model, |_, _, cx| cx.notify());
         Self {
             model,
-            layout: Layout::default(),
+            layout: Rc::default(),
+            sizes: Rc::default(),
+            cache_key: None,
             scroll: VirtualListScrollHandle::new(),
             _model_subscription: subscription,
         }
+    }
+
+    /// Recompute rows only if the data version, sort, column count or width changed.
+    fn ensure_layout(&mut self, width: Pixels, cx: &App) {
+        let model = self.model.read(cx);
+        let columns = Layout::columns_for(f32::from(width) - 2. * PAGE_PADDING);
+        let key = CacheKey {
+            revision: model.library_revision(),
+            sort: model.sort,
+            columns,
+            width: f32::from(width).round() as u32,
+        };
+        if self.cache_key == Some(key) {
+            return;
+        }
+        let layout = Layout::compute(model.library(), model.sort, columns);
+        self.sizes = Rc::new(
+            layout
+                .rows
+                .iter()
+                .map(|row| size(width, Layout::row_height(row)))
+                .collect(),
+        );
+        self.layout = Rc::new(layout);
+        self.cache_key = Some(key);
+    }
+
+    /// The virtual list, sized by the measured width of the content area.
+    fn render_grid(&mut self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        self.ensure_layout(width, cx);
+        v_virtual_list(
+            cx.entity(),
+            "library-rows",
+            self.sizes.clone(),
+            move |this, range: Range<usize>, _window, cx| {
+                let layout = this.layout.clone();
+                layout.rows[range]
+                    .iter()
+                    .map(|row| this.render_row(row, width, layout.columns, cx))
+                    .collect()
+            },
+        )
+        .track_scroll(&self.scroll)
+        .size_full()
+        .into_any_element()
     }
 
     fn open(&self, key: &InstanceKey, cx: &mut App) {
@@ -225,7 +280,7 @@ impl LibraryView {
                 let now = model.now;
                 let cards: Vec<(LibraryItem, i64)> = ixs
                     .iter()
-                    .map(|&i| (model.library[i].clone(), now))
+                    .map(|&i| (model.library()[i].clone(), now))
                     .collect();
                 let spacers = columns.saturating_sub(cards.len());
                 let cards: Vec<AnyElement> = cards
@@ -370,28 +425,12 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (count, sort, empty) = {
+        let (count, sort) = {
             let m = self.model.read(cx);
-            (m.library.len(), m.sort, m.library.is_empty())
+            (m.library().len(), m.sort)
         };
-        let available = f32::from(window.viewport_size().width) - RAIL_WIDTH - 2. * PAGE_PADDING;
-        let columns = Layout::columns_for(available);
-        let layout = {
-            let m = self.model.read(cx);
-            Layout::compute(&m.library, m.sort, columns)
-        };
-        let width = px(available + 2. * PAGE_PADDING);
-        let sizes: Rc<Vec<Size<Pixels>>> = Rc::new(
-            layout
-                .rows
-                .iter()
-                .map(|row| size(width, Layout::row_height(row)))
-                .collect(),
-        );
-        self.layout = layout;
-
         let toolbar = self.toolbar(count, sort, cx);
-        let body: AnyElement = if empty {
+        let body: AnyElement = if count == 0 {
             div()
                 .id("library-empty")
                 .test_support()
@@ -406,27 +445,17 @@ impl Render for LibraryView {
                 ))
                 .into_any_element()
         } else {
+            let view = cx.entity();
             div()
                 .id("library-grid")
                 .test_support()
                 .flex_1()
                 .min_h_0()
-                .child(
-                    v_virtual_list(
-                        cx.entity(),
-                        "library-rows",
-                        sizes,
-                        move |this, range: Range<usize>, _window, cx| {
-                            let rows: Vec<Row> = this.layout.rows[range].to_vec();
-                            let columns = this.layout.columns;
-                            rows.iter()
-                                .map(|row| this.render_row(row, width, columns, cx))
-                                .collect()
-                        },
-                    )
-                    .track_scroll(&self.scroll)
-                    .size_full(),
-                )
+                // Columns come from the width the grid is actually given (after the
+                // rail and any future side panels), not from the window.
+                .child(container_query(move |size, _window, cx| {
+                    view.update(cx, |this, cx| this.render_grid(size.width, cx))
+                }))
                 .into_any_element()
         };
 

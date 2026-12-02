@@ -37,8 +37,14 @@ pub struct SettingsSection {
 }
 
 /// **Settings section registry.** One line per section, in display order.
-pub static SETTINGS_SECTIONS: &[SettingsSection] =
-    &[general::SECTION, java::SECTION, appearance::SECTION];
+// One entry per line with a trailing comma, so parallel PRs append lines without
+// conflicting; `rustfmt::skip` stops rustfmt from collapsing the list.
+#[rustfmt::skip]
+pub static SETTINGS_SECTIONS: &[SettingsSection] = &[
+    general::SECTION,
+    java::SECTION,
+    appearance::SECTION,
+];
 
 pub struct SettingsView {
     model: Entity<AppModel>,

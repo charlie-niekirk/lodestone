@@ -87,17 +87,23 @@ impl AppShell {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscriptions = vec![
-            cx.observe(&model, |this, _, cx| {
-                this.sync_theme(cx);
+            cx.observe_in(&model, window, |this, _, window, cx| {
+                this.sync_theme(window, cx);
                 cx.notify();
             }),
-            cx.observe_window_appearance(window, |this, _, cx| {
+            cx.observe_window_appearance(window, |this, window, cx| {
                 // Follow the OS only while the user asked for System.
                 if this.model.read(cx).settings.theme == ThemePreference::System {
                     this.applied_theme = None;
-                    this.sync_theme(cx);
+                    this.sync_theme(window, cx);
                     cx.notify();
                 }
+            }),
+            // When the focused element leaves the tree (an input on a page we navigated
+            // away from, say), nothing is focused and key chords would bypass the shell's
+            // key context. Take focus back so shortcuts keep working.
+            cx.on_focus_lost(window, |this, window, cx| {
+                window.focus(&this.focus, cx);
             }),
         ];
         let mut shell = Self {
@@ -108,7 +114,7 @@ impl AppShell {
             applied_theme: None,
             _subscriptions: subscriptions,
         };
-        shell.sync_theme(cx);
+        shell.sync_theme(window, cx);
         shell
     }
 
@@ -116,11 +122,12 @@ impl AppShell {
         &self.model
     }
 
-    fn sync_theme(&mut self, cx: &mut Context<Self>) {
+    fn sync_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
         let wanted = self.model.read(cx).settings.theme;
         if self.applied_theme != Some(wanted) {
             self.applied_theme = Some(wanted);
-            theme::apply(wanted, cx);
+            // `window.appearance()`, not the app-level value, which is wrong on Linux.
+            theme::apply(wanted, window.appearance(), cx);
         }
     }
 

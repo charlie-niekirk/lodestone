@@ -143,7 +143,11 @@ pub struct RouteChanged(pub Route);
 
 /// Everything the shell renders.
 pub struct AppModel {
-    pub library: Vec<LibraryItem>,
+    library: Vec<LibraryItem>,
+    /// Bumped whenever something the library *layout* depends on changes
+    /// (items added/removed, name, group or last-played edited). Progress and run
+    /// state updates do not bump it, so the grid can cache its grouping.
+    library_revision: u64,
     pub settings: SettingsModel,
     pub sort: SortOrder,
     /// "Now" for relative timestamps; injected so tests are deterministic.
@@ -158,6 +162,7 @@ impl AppModel {
     pub fn new(library: Vec<LibraryItem>, now: UnixSeconds) -> Self {
         Self {
             library,
+            library_revision: 0,
             settings: SettingsModel::default(),
             sort: SortOrder::default(),
             now,
@@ -190,6 +195,42 @@ impl AppModel {
 
     pub fn route(&self) -> &Route {
         &self.route
+    }
+
+    pub fn library(&self) -> &[LibraryItem] {
+        &self.library
+    }
+
+    /// Changes only when the grid's grouping/order inputs change; see the field docs.
+    pub fn library_revision(&self) -> u64 {
+        self.library_revision
+    }
+
+    /// Replace the whole library (PR-108: initial load, refresh after create/delete).
+    pub fn set_library(&mut self, library: Vec<LibraryItem>, cx: &mut Context<Self>) {
+        self.library = library;
+        self.library_revision += 1;
+        cx.notify();
+    }
+
+    /// Edit one instance in place (PR-108: progress ticks, state changes, renames).
+    /// Cheap for progress/state updates: the layout revision only moves when a field
+    /// the grid groups or sorts by actually changed.
+    pub fn update_item(
+        &mut self,
+        key: &InstanceKey,
+        edit: impl FnOnce(&mut LibraryItem),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.library.iter_mut().find(|item| &item.key == key) else {
+            return;
+        };
+        let before = (item.name.clone(), item.group.clone(), item.last_played);
+        edit(item);
+        if before != (item.name.clone(), item.group.clone(), item.last_played) {
+            self.library_revision += 1;
+        }
+        cx.notify();
     }
 
     pub fn instance(&self, key: &InstanceKey) -> Option<&LibraryItem> {
@@ -256,14 +297,12 @@ impl AppModel {
 
     /// Mock launch toggle until PR-108 wires the core: Idle ⇄ Running.
     pub fn toggle_running(&mut self, key: &InstanceKey, cx: &mut Context<Self>) {
-        if let Some(item) = self.library.iter_mut().find(|item| &item.key == key) {
-            item.state = match item.state {
-                InstanceState::Idle => InstanceState::Running,
-                InstanceState::Running => InstanceState::Idle,
-                InstanceState::Installing { .. } => return,
-            };
-            cx.notify();
-        }
+        let next = match self.instance(key).map(|item| &item.state) {
+            Some(InstanceState::Idle) => InstanceState::Running,
+            Some(InstanceState::Running) => InstanceState::Idle,
+            _ => return,
+        };
+        self.update_item(key, |item| item.state = next, cx);
     }
 }
 
@@ -294,6 +333,37 @@ pub fn relative_time(then: Option<UnixSeconds>, now: UnixSeconds) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn layout_revision_ignores_progress_but_tracks_grouping(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let model = cx.new(|_| AppModel::mock());
+        let key: InstanceKey = "fresh-install".into();
+        let revision =
+            |cx: &mut gpui_kit::TestAppContext| cx.read(|cx| model.read(cx).library_revision());
+        let start = revision(cx);
+
+        // Progress ticks (what the core sends many times a second) leave the layout alone.
+        for step in 1..=5 {
+            let progress = step as f32 / 10.0;
+            model.update(cx, |m, cx| {
+                m.update_item(
+                    &key,
+                    |i| i.state = InstanceState::Installing { progress },
+                    cx,
+                )
+            });
+        }
+        assert_eq!(revision(cx), start);
+
+        // Renaming, regrouping or replaying changes the grid, so the revision moves.
+        model.update(cx, |m, cx| {
+            m.update_item(&key, |i| i.name = "Renamed".into(), cx)
+        });
+        assert_eq!(revision(cx), start + 1);
+        model.update(cx, |m, cx| m.set_library(Vec::new(), cx));
+        assert_eq!(revision(cx), start + 2);
+    }
 
     #[test]
     fn relative_time_buckets() {
