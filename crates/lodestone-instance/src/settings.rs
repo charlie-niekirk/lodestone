@@ -74,16 +74,24 @@ pub struct EffectiveSettings {
 /// * `env`: merged per key, the instance wins.
 /// * `wrapper_command` / hooks: an instance value replaces the global one; an empty or
 ///   whitespace-only instance value *clears* it (to opt out of a global wrapper).
-/// * Memory is normalised so that `memory_max_mb >= memory_min_mb` (max is raised).
+/// * Memory: an explicit instance value always wins over the global one, and the other bound
+///   is adjusted so that `memory_min_mb <= memory_max_mb`. Only the instance's max set: the
+///   minimum is lowered to it if needed. Only its min set: the maximum is raised to it if
+///   needed. Both set but inverted: the maximum (the ceiling) wins and the minimum is
+///   lowered to it.
 pub fn effective_settings(
     global: &GlobalSettings,
     instance: &InstanceSettings,
 ) -> EffectiveSettings {
-    let memory_min_mb = instance.memory_min_mb.unwrap_or(global.memory_min_mb);
-    let memory_max_mb = instance
-        .memory_max_mb
-        .unwrap_or(global.memory_max_mb)
-        .max(memory_min_mb);
+    let (memory_min_mb, memory_max_mb) = match (instance.memory_min_mb, instance.memory_max_mb) {
+        (Some(min), Some(max)) => (min.min(max), max),
+        (Some(min), None) => (min, global.memory_max_mb.max(min)),
+        (None, Some(max)) => (global.memory_min_mb.min(max), max),
+        (None, None) => (
+            global.memory_min_mb.min(global.memory_max_mb),
+            global.memory_max_mb,
+        ),
+    };
 
     let mut env = global.env.clone();
     if let Some(over) = &instance.env {
@@ -195,13 +203,44 @@ mod tests {
     }
 
     #[test]
-    fn max_memory_never_below_min() {
-        let inst = InstanceSettings {
-            memory_min_mb: Some(6000),
-            ..InstanceSettings::default()
+    fn explicit_instance_memory_wins_and_the_other_bound_adapts() {
+        let g = GlobalSettings::default(); // 512 / 4096
+        let mem = |min, max| {
+            let e = effective_settings(
+                &g,
+                &InstanceSettings {
+                    memory_min_mb: min,
+                    memory_max_mb: max,
+                    ..InstanceSettings::default()
+                },
+            );
+            (e.memory_min_mb, e.memory_max_mb)
         };
-        let e = effective_settings(&GlobalSettings::default(), &inst);
-        assert_eq!((e.memory_min_mb, e.memory_max_mb), (6000, 6000));
+        assert_eq!(mem(Some(6000), None), (6000, 6000), "min raises max");
+        assert_eq!(
+            mem(None, Some(256)),
+            (256, 256),
+            "max lowers min, not vice versa"
+        );
+        assert_eq!(mem(None, Some(2048)), (512, 2048));
+        assert_eq!(mem(Some(1024), Some(2048)), (1024, 2048));
+        assert_eq!(
+            mem(Some(3000), Some(2000)),
+            (2000, 2000),
+            "inverted: ceiling wins"
+        );
+        assert_eq!(mem(None, None), (512, 4096));
+    }
+
+    #[test]
+    fn inconsistent_global_memory_is_normalised() {
+        let g = GlobalSettings {
+            memory_min_mb: 8000,
+            memory_max_mb: 4096,
+            ..GlobalSettings::default()
+        };
+        let e = effective_settings(&g, &InstanceSettings::default());
+        assert_eq!((e.memory_min_mb, e.memory_max_mb), (4096, 4096));
     }
 
     #[test]

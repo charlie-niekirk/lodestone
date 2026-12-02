@@ -79,12 +79,12 @@ pub struct InstanceConfig {
     pub loader: Loader,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loader_version: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "toml_datetime")]
     pub created: OffsetDateTime,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        with = "toml_datetime::option"
     )]
     pub last_played: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "settings_is_empty")]
@@ -92,6 +92,92 @@ pub struct InstanceConfig {
     /// Top-level keys this version does not know; kept on rewrite.
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// (De)serialize an [`OffsetDateTime`] as a native TOML datetime
+/// (`created = 2026-12-02T14:44:58Z`). A quoted RFC 3339 string is accepted when reading,
+/// so a hand-edited file works either way.
+mod toml_datetime {
+    use serde::de::{self, MapAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+    use time::OffsetDateTime;
+    use time::format_description::well_known::Rfc3339;
+
+    pub fn serialize<S: Serializer>(t: &OffsetDateTime, s: S) -> Result<S::Ok, S::Error> {
+        let text = t.format(&Rfc3339).map_err(serde::ser::Error::custom)?;
+        let dt: toml::value::Datetime = text.parse().map_err(serde::ser::Error::custom)?;
+        serde::Serialize::serialize(&dt, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<OffsetDateTime, D::Error> {
+        d.deserialize_any(DateVisitor)
+    }
+
+    struct DateVisitor;
+
+    fn parse<E: de::Error>(text: &str) -> Result<OffsetDateTime, E> {
+        OffsetDateTime::parse(text, &Rfc3339).map_err(|e| {
+            E::custom(format!(
+                "invalid date-time `{text}` (need an offset, like 2026-12-02T14:44:58Z): {e}"
+            ))
+        })
+    }
+
+    impl<'de> Visitor<'de> for DateVisitor {
+        type Value = OffsetDateTime;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a TOML date-time or an RFC 3339 string")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            parse(v)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let dt = <toml::value::Datetime as serde::Deserialize>::deserialize(
+                de::value::MapAccessDeserializer::new(map),
+            )?;
+            parse(&dt.to_string())
+        }
+    }
+
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            t: &Option<OffsetDateTime>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            match t {
+                Some(t) => super::serialize(t, s),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<OffsetDateTime>, D::Error> {
+            struct OptVisitor;
+            impl<'de> Visitor<'de> for OptVisitor {
+                type Value = Option<OffsetDateTime>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an optional TOML date-time")
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+                fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                    super::deserialize(d).map(Some)
+                }
+            }
+            d.deserialize_option(OptVisitor)
+        }
+    }
 }
 
 fn settings_is_empty(s: &InstanceSettings) -> bool {

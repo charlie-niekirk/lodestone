@@ -5,8 +5,8 @@ icon = "icon.png"
 game_version = "1.21.1"
 loader = "neoforge"
 loader_version = "21.1.77"
-created = "2026-03-14T09:26:53Z"
-last_played = "2026-12-01T21:05:00Z"
+created = 2026-03-14T09:26:53Z
+last_played = 2026-12-01T21:05:00Z
 
 [settings]
 memory_max_mb = 6144

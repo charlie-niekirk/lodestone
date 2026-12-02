@@ -573,3 +573,393 @@ async fn touch_last_played_sets_a_recent_time() {
         ErrorKind::NotFound
     );
 }
+
+// ---- review follow-ups ----
+
+fn instance_dirs(tmp: &Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(tmp.join("instances"))
+        .map(|rd| {
+            rd.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Wait until no instance directory is half-built. A dropped operation finishes or cleans up
+/// on the blocking pool after its future is gone, and may not have claimed its directory yet,
+/// so "settled" means: no half-built directory for a whole quiet period.
+async fn wait_until_settled(tmp: &Path) {
+    let mut quiet = 0;
+    for _ in 0..2000 {
+        let unsettled = instance_dirs(tmp)
+            .iter()
+            .any(|d| !tmp.join("instances").join(d).join(INSTANCE_FILE).exists());
+        quiet = if unsettled { 0 } else { quiet + 1 };
+        if quiet >= 30 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("instance dirs never settled: {:?}", instance_dirs(tmp));
+}
+
+#[tokio::test]
+async fn hand_edited_datetimes_native_or_quoted_are_accepted() {
+    let (tmp, mgr) = setup();
+    let root = tmp.path().join("instances");
+    std::fs::create_dir_all(&root).unwrap();
+    let body = |created: &str, played: &str| {
+        format!(
+            "name = \"X\"\ngame_version = \"1.21.1\"\nloader = \"vanilla\"\ncreated = {created}\n{played}\nfuture_stamp = 2030-01-01T00:00:00Z\n"
+        )
+    };
+    for (dir, text) in [
+        (
+            "native",
+            body(
+                "2026-12-02T14:44:58Z",
+                "last_played = 2026-12-03T01:02:03+02:00",
+            ),
+        ),
+        (
+            "quoted",
+            body(
+                "\"2026-12-02T14:44:58Z\"",
+                "last_played = \"2026-12-03T01:02:03Z\"",
+            ),
+        ),
+        ("fractional", body("2026-12-02T14:44:58.250Z", "")),
+    ] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join(INSTANCE_FILE), text).unwrap();
+    }
+    let all = mgr.list().await.unwrap();
+    assert_eq!(all.len(), 3, "{all:?}");
+    let native = mgr.get(&id("native")).await.unwrap();
+    assert_eq!(native.config.created, datetime!(2026-12-02 14:44:58 UTC));
+    assert_eq!(
+        native.config.last_played,
+        Some(datetime!(2026-12-03 01:02:03 +2))
+    );
+    let quoted = mgr.get(&id("quoted")).await.unwrap();
+    assert_eq!(quoted.config.created, native.config.created);
+
+    // A rewrite keeps native datetimes (also in unknown keys) and does not quote them.
+    mgr.rename(&id("quoted"), "Y").await.unwrap();
+    let text = std::fs::read_to_string(root.join("quoted").join(INSTANCE_FILE)).unwrap();
+    assert!(text.contains("created = 2026-12-02T14:44:58Z"), "{text}");
+    assert!(
+        text.contains("future_stamp = 2030-01-01T00:00:00Z"),
+        "{text}"
+    );
+
+    // A date-time without an offset is a clear error for that one instance only.
+    std::fs::create_dir(root.join("local")).unwrap();
+    std::fs::write(
+        root.join("local").join(INSTANCE_FILE),
+        body("2026-12-02T14:44:58", ""),
+    )
+    .unwrap();
+    assert_eq!(
+        mgr.get(&id("local")).await.unwrap_err().kind(),
+        ErrorKind::Parse
+    );
+    assert_eq!(mgr.list().await.unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_then_recreate_keeps_updates_serialised() {
+    let (_tmp, mgr) = setup();
+    for round in 0..10 {
+        let first = mgr.create(new("Phoenix")).await.unwrap();
+        // Updaters queue on the instance while it is being deleted.
+        let early: Vec<_> = (0..4)
+            .map(|i| {
+                let (mgr, id) = (mgr.clone(), first.id.clone());
+                tokio::spawn(async move {
+                    let _ = mgr
+                        .update(&id, move |c| {
+                            c.settings
+                                .env
+                                .get_or_insert_with(BTreeMap::new)
+                                .insert(format!("E{i}"), "x".into());
+                        })
+                        .await;
+                })
+            })
+            .collect();
+        let deleter = {
+            let (mgr, id) = (mgr.clone(), first.id.clone());
+            tokio::spawn(async move { mgr.delete(&id).await })
+        };
+        let _ = deleter.await.unwrap();
+        for t in early {
+            t.await.unwrap();
+        }
+        // Same slug again, then two more concurrent updates: neither may be lost.
+        let again = mgr.create(new("Phoenix")).await.unwrap();
+        assert_eq!(again.id, first.id, "round {round}");
+        let tasks: Vec<_> = (0..2)
+            .map(|i| {
+                let (mgr, id) = (mgr.clone(), again.id.clone());
+                tokio::spawn(async move {
+                    mgr.update(&id, move |c| {
+                        c.settings
+                            .env
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(format!("L{i}"), "x".into());
+                    })
+                    .await
+                    .unwrap();
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let env = mgr
+            .get(&again.id)
+            .await
+            .unwrap()
+            .config
+            .settings
+            .env
+            .unwrap();
+        assert!(
+            env.contains_key("L0") && env.contains_key("L1"),
+            "round {round}: {env:?}"
+        );
+        mgr.delete(&again.id).await.unwrap();
+    }
+}
+
+/// Root ignores permission bits, so the failure injection below cannot work for it.
+#[cfg(unix)]
+fn permissions_are_enforced() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = std::fs::read_dir(probe.path()).is_err();
+    std::fs::set_permissions(probe.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    enforced
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_duplicate_leaves_nothing_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, mgr) = setup();
+    let src = mgr.create(new("Source")).await.unwrap();
+    let mc = src.minecraft_dir();
+    // Copied (in name order) before the failure; read-only, like some mod caches.
+    std::fs::create_dir_all(mc.join("a_ro/inner")).unwrap();
+    std::fs::write(mc.join("a_ro/inner/file.txt"), b"x").unwrap();
+    std::fs::set_permissions(
+        mc.join("a_ro/inner"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    std::fs::set_permissions(mc.join("a_ro"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Unreadable: the copy fails after `a_ro` is done.
+    std::fs::create_dir_all(mc.join("z_bad")).unwrap();
+    std::fs::set_permissions(mc.join("z_bad"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let restore = || {
+        for p in ["a_ro", "a_ro/inner", "z_bad"] {
+            let _ = std::fs::set_permissions(mc.join(p), std::fs::Permissions::from_mode(0o755));
+        }
+    };
+    if !permissions_are_enforced() {
+        restore();
+        return;
+    }
+
+    let err = mgr.duplicate(&src.id, "Source Copy").await;
+    assert!(err.is_err());
+    assert_eq!(
+        instance_dirs(tmp.path()),
+        ["source"],
+        "no partial directory left"
+    );
+    assert_eq!(mgr.list().await.unwrap().len(), 1);
+
+    // The slug is not blocked: once the problem is gone the same name works.
+    restore();
+    let ok = mgr.duplicate(&src.id, "Source Copy").await.unwrap();
+    assert_eq!(ok.id.as_str(), "source-copy");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn duplicate_applies_directory_permissions_after_copying() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, mgr) = setup();
+    let src = mgr.create(new("Perms")).await.unwrap();
+    let ro = src.minecraft_dir().join("ro");
+    std::fs::create_dir_all(ro.join("sub")).unwrap();
+    std::fs::write(ro.join("sub/f"), b"data").unwrap();
+    std::fs::set_permissions(ro.join("sub"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let copy = mgr.duplicate(&src.id, "Perms Copy").await;
+    let copied = copy.as_ref().map(|c| c.minecraft_dir().join("ro")).ok();
+    // Make everything deletable again before asserting so the temp dir can be removed.
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(ro.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copied = copied.expect("copy of read-only dirs succeeds");
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&copied), 0o555);
+    assert_eq!(mode(&copied.join("sub")), 0o555);
+    assert_eq!(std::fs::read(copied.join("sub/f")).unwrap(), b"data");
+    for p in [copied.join("sub"), copied.clone()] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_duplicate_stops_copying_and_cleans_up() {
+    let (tmp, mgr) = setup();
+    let src = mgr.create(new("Big")).await.unwrap();
+    for d in 0..30 {
+        let dir = src.minecraft_dir().join(format!("d{d:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..200 {
+            std::fs::write(dir.join(format!("f{f}")), b"0123456789").unwrap();
+        }
+    }
+    // Poll the duplicate once so it is under way, then drop it.
+    {
+        let fut = mgr.duplicate(&src.id, "Big Copy");
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            r = &mut fut => { r.unwrap(); }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+        }
+    }
+    wait_until_settled(tmp.path()).await;
+    // Either it was already finished (a complete copy) or nothing is left; never a ghost.
+    let dirs = instance_dirs(tmp.path());
+    assert!(dirs == ["big"] || dirs == ["big", "big-copy"], "{dirs:?}");
+    let listed = mgr.list().await.unwrap().len();
+    assert_eq!(listed, dirs.len());
+    // And the name is usable straight away.
+    let again = mgr.duplicate(&src.id, "Big Copy").await.unwrap();
+    assert!(again.id.as_str().starts_with("big-copy"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_create_leaves_no_ghost() {
+    let (tmp, mgr) = setup();
+    let icon = tmp.path().join("big.png");
+    write_png(&icon, 2000, 2000);
+    for round in 0..12 {
+        let mut n = new("Fleeting");
+        n.icon = (round % 2 == 0).then(|| icon.clone());
+        {
+            // Poll once, then drop the future (end of this block) while the work is in flight.
+            let fut = mgr.create(n);
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                r = &mut fut => { r.unwrap(); }
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        wait_until_settled(tmp.path()).await;
+        let dirs = instance_dirs(tmp.path());
+        assert_eq!(
+            mgr.list().await.unwrap().len(),
+            dirs.len(),
+            "round {round}: {dirs:?}"
+        );
+        // Tidy for the next round.
+        for inst in mgr.list().await.unwrap() {
+            mgr.delete(&inst.id).await.unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn duplicate_retargets_absolute_symlinks_into_the_copy() {
+    let (_tmp, mgr) = setup();
+    let src = mgr.create(new("Links")).await.unwrap();
+    let mc = src.minecraft_dir();
+    std::fs::write(mc.join("real.txt"), b"original").unwrap();
+    std::os::unix::fs::symlink(mc.join("real.txt"), mc.join("abs.txt")).unwrap();
+    std::os::unix::fs::symlink("real.txt", mc.join("rel.txt")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", mc.join("outside.txt")).unwrap();
+
+    let copy = mgr.duplicate(&src.id, "Links Copy").await.unwrap();
+    let cmc = copy.minecraft_dir();
+    assert_eq!(
+        std::fs::read_link(cmc.join("abs.txt")).unwrap(),
+        cmc.join("real.txt")
+    );
+    assert_eq!(
+        std::fs::read_link(cmc.join("rel.txt")).unwrap(),
+        Path::new("real.txt")
+    );
+    assert_eq!(
+        std::fs::read_link(cmc.join("outside.txt")).unwrap(),
+        Path::new("/etc/hosts")
+    );
+
+    // Writing through the copy's link must not touch the source.
+    std::fs::write(cmc.join("abs.txt"), b"changed").unwrap();
+    assert_eq!(std::fs::read(mc.join("real.txt")).unwrap(), b"original");
+    assert_eq!(std::fs::read(cmc.join("real.txt")).unwrap(), b"changed");
+}
+
+#[tokio::test]
+async fn list_never_returns_ids_the_other_calls_reject() {
+    let (tmp, mgr) = setup();
+    let ok = mgr.create(new("Fine")).await.unwrap();
+    let root = tmp.path().join("instances");
+    for odd in ["odd.", "has space ", "semi:colon"] {
+        std::fs::create_dir(root.join(odd)).unwrap();
+        std::fs::write(
+            root.join(odd).join(INSTANCE_FILE),
+            "name = \"Odd\"\ngame_version = \"1\"\nloader = \"vanilla\"\ncreated = 2026-01-01T00:00:00Z\n",
+        )
+        .unwrap();
+    }
+    let listed = mgr.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, ok.id);
+    for inst in listed {
+        mgr.get(&inst.id).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn updates_to_the_source_are_not_blocked_by_a_running_duplicate() {
+    let (_tmp, mgr) = setup();
+    let src = mgr.create(new("Busy Source")).await.unwrap();
+    for d in 0..20 {
+        let dir = src.minecraft_dir().join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..200 {
+            std::fs::write(dir.join(format!("f{f}")), b"x").unwrap();
+        }
+    }
+    let dup = {
+        let (mgr, id) = (mgr.clone(), src.id.clone());
+        tokio::spawn(async move { mgr.duplicate(&id, "Busy Copy").await })
+    };
+    // Give the copy a head start, then update the source while it is (probably) still copying.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    for i in 0..20 {
+        mgr.update(&src.id, move |c| c.group = Some(format!("g{i}")))
+            .await
+            .unwrap();
+    }
+    let copy = dup.await.unwrap().unwrap();
+    assert!(copy.minecraft_dir().join("d19/f199").is_file());
+    assert_eq!(
+        mgr.get(&src.id).await.unwrap().config.group.as_deref(),
+        Some("g19")
+    );
+}
