@@ -86,7 +86,7 @@ The orchestrator keeps this table current.
 | Phase | State | Tag |
 | --- | --- | --- |
 | 0 Bootstrap | done | `phase-0` |
-| 1 Vanilla launches | in progress | |
+| 1 Vanilla launches | done (PR-101–109, 104a) | `phase-1` |
 | 2 Loaders + Modrinth | not started | |
 | 3 Sources, imports, safety net | not started | |
 | 4 Game data, player features | not started | |
