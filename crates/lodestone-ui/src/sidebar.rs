@@ -2,9 +2,9 @@
 
 use crate::model::AppModel;
 use crate::routes::{self, Placement, RouteEntry};
-use gpui_kit::assets::IconName;
+use crate::views::accounts::account_button;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, Selectable, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Entity, SharedString, Window, div, px};
 
@@ -59,7 +59,7 @@ impl IconRail {
 }
 
 impl RenderOnce for IconRail {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let main = routes::ROUTES
             .iter()
             .filter(|e| e.placement == Placement::Main)
@@ -84,14 +84,7 @@ impl RenderOnce for IconRail {
             .border_color(cx.theme().sidebar_border)
             .children(main)
             .child(div().flex_1())
-            .child(
-                // Accounts arrive with PR-109; keep the slot so the layout is final.
-                Button::new("nav-accounts")
-                    .ghost()
-                    .icon(Icon::new(IconName::CircleUser))
-                    .tooltip("Accounts")
-                    .disabled(true),
-            )
+            .child(account_button(&self.model, window, cx))
             .children(footer)
     }
 }
