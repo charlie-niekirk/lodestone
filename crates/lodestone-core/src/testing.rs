@@ -18,6 +18,10 @@ pub const MANIFEST_FIXTURE: &str = include_str!("../tests/fixtures/version_manif
 /// open: only SIGKILL ends it.
 pub const STUBBORN_GAME: &str = "trap '' TERM\necho started\nwhile true; do sleep 0.2; done\n";
 
+pub use crate::accounts::fake::{
+    FAKE_CLIENT_ID, FAKE_PLAYER_NAME, FAKE_USER_CODE, FakeAuth, XERR_CHILD_ACCOUNT,
+};
+
 /// A started, offline core in a temp dir. Dropping it shuts the core down and removes the dir.
 pub struct TestCore {
     // Declared first: the core shuts down before its directory is removed.
@@ -34,11 +38,42 @@ impl Default for TestCore {
 impl TestCore {
     /// Start a core in a fresh temp dir with the manifest fixture cached, on a small runtime
     /// (tests run many cores in parallel).
+    ///
+    /// Onboarding counts as done (see [`TestCore::first_run`]).
     pub fn start() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         seed_manifest(dir.path());
+        std::fs::write(dir.path().join(crate::onboarding::DONE_FILE), "completed\n")
+            .expect("onboarding marker");
         let core = Core::start(CoreConfig::at(dir.path()).offline(true).small_runtime())
             .expect("core starts");
+        Self { core, dir }
+    }
+
+    /// Like [`start`](Self::start), but a first run: onboarding has not been done.
+    pub fn first_run() -> Self {
+        let tc = Self::start();
+        std::fs::remove_file(tc.dir.path().join(crate::onboarding::DONE_FILE))
+            .expect("remove onboarding marker");
+        tc
+    }
+
+    /// Like [`start`](Self::start), with Microsoft sign-in served by `auth` (a configured client
+    /// ID unless `client_id` is `None`), secrets kept in memory, and onboarding done unless
+    /// `first_run`.
+    pub fn with_auth(auth: &FakeAuth, client_id: Option<&str>, first_run: bool) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        seed_manifest(dir.path());
+        if !first_run {
+            std::fs::write(dir.path().join(crate::onboarding::DONE_FILE), "completed\n")
+                .expect("onboarding marker");
+        }
+        let accounts = auth.manager(lodestone_store::DataDirs::at(dir.path()), client_id);
+        let core = Core::start_with_accounts(
+            CoreConfig::at(dir.path()).offline(true).small_runtime(),
+            accounts,
+        )
+        .expect("core starts");
         Self { core, dir }
     }
 

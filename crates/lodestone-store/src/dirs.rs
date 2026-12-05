@@ -2,10 +2,14 @@
 
 use lodestone_types::{Error, Result};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Environment variable that overrides the data directory (tests, portable installs).
 pub const DATA_DIR_ENV: &str = "LODESTONE_DATA_DIR";
+
+/// File in the platform default data directory that points at the data directory the user
+/// chose during onboarding (one line: an absolute path). Absent for the default location.
+pub const LOCATION_POINTER_FILE: &str = "location";
 
 /// Every path Lodestone owns, derived from one root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,8 +21,40 @@ impl DataDirs {
     /// `LODESTONE_DATA_DIR` if set (and non-empty), else the platform default:
     /// macOS `~/Library/Application Support/Lodestone`, Linux
     /// `$XDG_DATA_HOME/lodestone` (fallback `~/.local/share/lodestone`).
+    ///
+    /// Without the override, the location the user chose in onboarding wins over the platform
+    /// default (see [`LOCATION_POINTER_FILE`]).
     pub fn resolve() -> Result<Self> {
-        Self::resolve_with(std::env::var_os(DATA_DIR_ENV))
+        let override_dir = std::env::var_os(DATA_DIR_ENV).filter(|d| !d.is_empty());
+        if override_dir.is_some() {
+            return Self::resolve_with(override_dir);
+        }
+        let default = Self::resolve_with(None)?;
+        Ok(match Self::read_location_pointer(&default.root) {
+            Some(chosen) => Self::at(chosen),
+            None => default,
+        })
+    }
+
+    /// The directory the pointer file in `default_root` names, if it holds an absolute path.
+    pub fn read_location_pointer(default_root: &Path) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(default_root.join(LOCATION_POINTER_FILE)).ok()?;
+        let path = PathBuf::from(text.lines().next()?.trim());
+        path.is_absolute().then_some(path)
+    }
+
+    /// Point future launches at `chosen` (an absolute path) by writing the pointer file into
+    /// `default_root`. Choosing `default_root` itself removes the pointer.
+    pub fn write_location_pointer(default_root: &Path, chosen: &Path) -> Result<()> {
+        let file = default_root.join(LOCATION_POINTER_FILE);
+        if chosen == default_root {
+            return match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::io(&file, e)),
+                _ => Ok(()),
+            };
+        }
+        std::fs::create_dir_all(default_root).map_err(|e| Error::io(default_root, e))?;
+        crate::atomic_write(&file, format!("{}\n", chosen.display()).as_bytes())
     }
 
     /// [`resolve`](Self::resolve) with the override passed explicitly.
@@ -101,6 +137,24 @@ mod tests {
         assert_eq!(d.root, PathBuf::from("/tmp/x"));
         let d = DataDirs::resolve_with(Some("".into())).unwrap();
         assert!(d.root.ends_with("Lodestone") || d.root.ends_with("lodestone"));
+    }
+
+    #[test]
+    fn location_pointer_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default = tmp.path().join("default");
+        let chosen = tmp.path().join("elsewhere");
+        assert_eq!(DataDirs::read_location_pointer(&default), None);
+        DataDirs::write_location_pointer(&default, &chosen).unwrap();
+        assert_eq!(DataDirs::read_location_pointer(&default), Some(chosen));
+        // Choosing the default again removes the pointer; doing it twice is fine.
+        DataDirs::write_location_pointer(&default, &default).unwrap();
+        DataDirs::write_location_pointer(&default, &default).unwrap();
+        assert_eq!(DataDirs::read_location_pointer(&default), None);
+        // Relative paths are ignored.
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::write(default.join(LOCATION_POINTER_FILE), "relative/dir\n").unwrap();
+        assert_eq!(DataDirs::read_location_pointer(&default), None);
     }
 
     #[test]

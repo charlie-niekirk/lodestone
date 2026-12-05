@@ -28,6 +28,7 @@ mod instances;
 mod java;
 mod jobs;
 mod launch;
+mod onboarding;
 mod services;
 mod task;
 #[cfg(any(test, feature = "test-support"))]
@@ -44,6 +45,7 @@ pub use launch::{
     RunningGame,
 };
 pub use lodestone_launch::KILL_GRACE;
+pub use onboarding::{OnboardingApi, OnboardingStatus};
 pub use task::CoreTask;
 pub use versions::{VersionList, VersionSummary, VersionsApi};
 
@@ -154,6 +156,18 @@ impl Core {
     /// Create the data directory layout, open the database and start a multi-thread Tokio
     /// runtime on threads of its own. Call once, before the UI starts (it touches the disk).
     pub fn start(config: CoreConfig) -> Result<Core> {
+        Self::start_inner(config, None)
+    }
+
+    /// [`start`](Self::start) with a prepared [`AccountManager`] (a fake sign-in backend and
+    /// an in-memory secret store). Tests only.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn start_with_accounts(config: CoreConfig, accounts: AccountManager) -> Result<Core> {
+        Self::start_inner(config, Some(accounts))
+    }
+
+    fn start_inner(config: CoreConfig, accounts: Option<AccountManager>) -> Result<Core> {
         let dirs = match config.data_dir {
             Some(dir) => DataDirs::at(dir),
             None => DataDirs::resolve()?,
@@ -171,7 +185,7 @@ impl Core {
         let runtime = builder
             .build()
             .map_err(|e| Error::other(format!("could not start the core runtime: {e}")))?;
-        let accounts = AccountManager::new(dirs.clone(), http.clone());
+        let accounts = accounts.unwrap_or_else(|| AccountManager::new(dirs.clone(), http.clone()));
         let services = CoreServices::new(
             dirs,
             config.offline,

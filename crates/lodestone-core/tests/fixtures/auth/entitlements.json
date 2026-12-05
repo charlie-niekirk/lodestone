@@ -1,0 +1,15 @@
+{
+  "items": [
+    {
+      "name": "product_minecraft",
+      "signature": "FIXTURE-SIG"
+    },
+    {
+      "name": "game_minecraft",
+      "signature": "FIXTURE-SIG"
+    }
+  ],
+  "signature": "FIXTURE-SIG",
+  "keyId": "1",
+  "requestId": "00000000-0000-0000-0000-000000000000"
+}

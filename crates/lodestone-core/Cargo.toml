@@ -10,7 +10,7 @@ publish.workspace = true
 
 [features]
 # `lodestone_core::testing`: a Core over a temp data dir seeded with fixtures (no network).
-test-support = ["dep:tempfile"]
+test-support = ["dep:tempfile", "dep:wiremock"]
 
 [dependencies]
 futures.workspace = true
@@ -26,9 +26,11 @@ tempfile = { workspace = true, optional = true }
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+wiremock = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

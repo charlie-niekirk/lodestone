@@ -43,6 +43,7 @@ pub struct SettingsSection {
 pub static SETTINGS_SECTIONS: &[SettingsSection] = &[
     general::SECTION,
     java::SECTION,
+    crate::views::accounts::SECTION,
     appearance::SECTION,
 ];
 
