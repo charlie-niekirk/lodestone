@@ -80,11 +80,27 @@ pub fn java(path: &str, arch: Arch) -> JavaInstall {
     }
 }
 
+/// Create an executable script in one step (mode 0o755) and close it before returning, so no
+/// writer of ours is still open when the script is spawned (Linux `ETXTBSY`).
+#[cfg(unix)]
+pub fn write_executable(path: &Path, contents: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o755)
+        .open(path)
+        .unwrap();
+    f.write_all(contents.as_bytes()).unwrap();
+    f.sync_all().unwrap();
+}
+
 /// A shell script standing in for `java`: answers the `-XshowSettings` probe the way a real
 /// JVM does (on stderr) so `RuntimeManager::ensure_with` accepts it as a user override.
 #[cfg(unix)]
 pub fn fake_java(dir: &Path, arch: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let java = bin.join("java");
@@ -92,7 +108,6 @@ pub fn fake_java(dir: &Path, arch: &str) -> PathBuf {
         "#!/bin/sh\ncat >&2 <<'EOF'\nProperty settings:\n    java.home = {}\n    java.vendor = Fake\n    java.version = 21.0.4\n    os.arch = {arch}\nEOF\n",
         dir.display()
     );
-    std::fs::write(&java, script).unwrap();
-    std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&java, &script);
     java
 }

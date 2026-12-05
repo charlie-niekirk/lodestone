@@ -72,13 +72,25 @@ impl TestCore {
     /// registered as running and watched like a real one (logs, Stop, exit). Unix only.
     #[cfg(unix)]
     pub fn fake_game(&self, id: &InstanceId, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         let dir = self.dir.path().join("fake");
         std::fs::create_dir_all(&dir).expect("fake game dir");
         let program = dir.join(format!("{id}.sh"));
-        std::fs::write(&program, format!("#!/bin/sh\n{body}")).expect("write fake game");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake game");
+        // Created executable in one step and closed before the spawn below, so no writer of
+        // ours is open when the script is exec'd (Linux ETXTBSY).
+        let mut script = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(&program)
+            .expect("create fake game");
+        script
+            .write_all(format!("#!/bin/sh\n{body}").as_bytes())
+            .and_then(|()| script.sync_all())
+            .expect("write fake game");
+        drop(script);
         let plan = lodestone_launch::LaunchPlan::new(
             program,
             vec![],

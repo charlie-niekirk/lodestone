@@ -60,8 +60,9 @@ const SPAWN_ATTEMPTS: u32 = 20;
 /// Linux refuses to `exec` a file while any process still holds it open for writing. That is
 /// transient and benign: a JRE that was just extracted or written, whose writer fd leaked into
 /// a concurrently forked child that has not reached its own `exec` yet (which closes it). Waiting
-/// a few milliseconds resolves it. The retry is bounded (~1 s at most); other errors, and a
-/// file that stays busy, are returned unchanged.
+/// a few milliseconds resolves it. The retry is bounded (20 attempts, ~1.5 s at most, and the
+/// caller also runs it under the probe timeout); other errors, and a file that stays busy, are
+/// returned unchanged.
 async fn spawn_java(java: &Path) -> std::io::Result<tokio::process::Child> {
     let mut delay = Duration::from_millis(5);
     let mut attempt = 1;
@@ -89,7 +90,19 @@ async fn spawn_java(java: &Path) -> std::io::Result<tokio::process::Child> {
 }
 
 pub(crate) async fn probe_with_timeout(java: &Path, timeout: Duration) -> Result<JavaInstall> {
-    let mut child = spawn_java(java).await.map_err(|e| Error::io(java, e))?;
+    // One deadline for spawn (including ETXTBSY retries) and the run, so `timeout` bounds all.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let timed_out = || {
+        Error::Process(format!(
+            "{} did not answer within {} s",
+            java.display(),
+            timeout.as_secs_f32()
+        ))
+    };
+    let mut child = match tokio::time::timeout_at(deadline, spawn_java(java)).await {
+        Ok(spawned) => spawned.map_err(|e| Error::io(java, e))?,
+        Err(_) => return Err(timed_out()),
+    };
     let mut stderr = child
         .stderr
         .take()
@@ -110,16 +123,12 @@ pub(crate) async fn probe_with_timeout(java: &Path, timeout: Duration) -> Result
         let status = child.wait().await.map_err(|e| Error::io(java, e))?;
         Ok::<_, Error>((out, status))
     };
-    let (out, status) = match tokio::time::timeout(timeout, run).await {
+    let (out, status) = match tokio::time::timeout_at(deadline, run).await {
         Ok(result) => result?,
         Err(_) => {
             // Kill and reap now; relying on drop would leave a zombie until tokio's reaper runs.
             let _ = child.kill().await;
-            return Err(Error::Process(format!(
-                "{} did not answer within {} s",
-                java.display(),
-                timeout.as_secs_f32()
-            )));
+            return Err(timed_out());
         }
     };
     if !status.success() {
@@ -373,12 +382,17 @@ mod tests {
             b"#!/bin/sh\nprintf '    java.home = /x\\n    java.version = 21\\n    os.arch = amd64\\n' >&2\n",
         )
         .unwrap();
-        // Still open: exec is refused right now.
-        let direct = std::process::Command::new(&java).output();
-        assert_eq!(
-            direct.unwrap_err().kind(),
-            std::io::ErrorKind::ExecutableFileBusy
-        );
+        // Still open: exec is refused right now. Some kernels (6.11+) no longer deny exec of a
+        // file open for writing; there is nothing to retry on those, so skip.
+        match std::process::Command::new(&java).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {}
+            other => {
+                eprintln!(
+                    "skipping: this kernel allows exec of a file open for writing ({other:?})"
+                );
+                return;
+            }
+        }
         let release = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             drop(f);
