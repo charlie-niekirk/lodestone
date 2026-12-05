@@ -52,15 +52,57 @@ pub async fn probe(java: &Path) -> Result<JavaInstall> {
     probe_with_timeout(java, PROBE_TIMEOUT).await
 }
 
+/// Spawn attempts when the kernel answers `ETXTBSY` ("Text file busy").
+const SPAWN_ATTEMPTS: u32 = 20;
+
+/// Spawn `java`, retrying briefly on `ETXTBSY`.
+///
+/// Linux refuses to `exec` a file while any process still holds it open for writing. That is
+/// transient and benign: a JRE that was just extracted or written, whose writer fd leaked into
+/// a concurrently forked child that has not reached its own `exec` yet (which closes it). Waiting
+/// a few milliseconds resolves it. The retry is bounded (20 attempts, ~1.5 s at most, and the
+/// caller also runs it under the probe timeout); other errors, and a file that stays busy, are
+/// returned unchanged.
+async fn spawn_java(java: &Path) -> std::io::Result<tokio::process::Child> {
+    let mut delay = Duration::from_millis(5);
+    let mut attempt = 1;
+    loop {
+        let spawned = Command::new(java)
+            .args(["-XshowSettings:properties", "-version"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+        match spawned {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_ATTEMPTS =>
+            {
+                tracing::debug!(java = %java.display(), attempt, "java is busy (ETXTBSY); retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(100));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 pub(crate) async fn probe_with_timeout(java: &Path, timeout: Duration) -> Result<JavaInstall> {
-    let mut child = Command::new(java)
-        .args(["-XshowSettings:properties", "-version"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| Error::io(java, e))?;
+    // One deadline for spawn (including ETXTBSY retries) and the run, so `timeout` bounds all.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let timed_out = || {
+        Error::Process(format!(
+            "{} did not answer within {} s",
+            java.display(),
+            timeout.as_secs_f32()
+        ))
+    };
+    let mut child = match tokio::time::timeout_at(deadline, spawn_java(java)).await {
+        Ok(spawned) => spawned.map_err(|e| Error::io(java, e))?,
+        Err(_) => return Err(timed_out()),
+    };
     let mut stderr = child
         .stderr
         .take()
@@ -81,16 +123,12 @@ pub(crate) async fn probe_with_timeout(java: &Path, timeout: Duration) -> Result
         let status = child.wait().await.map_err(|e| Error::io(java, e))?;
         Ok::<_, Error>((out, status))
     };
-    let (out, status) = match tokio::time::timeout(timeout, run).await {
+    let (out, status) = match tokio::time::timeout_at(deadline, run).await {
         Ok(result) => result?,
         Err(_) => {
             // Kill and reap now; relying on drop would leave a zombie until tokio's reaper runs.
             let _ = child.kill().await;
-            return Err(Error::Process(format!(
-                "{} did not answer within {} s",
-                java.display(),
-                timeout.as_secs_f32()
-            )));
+            return Err(timed_out());
         }
     };
     if !status.success() {
@@ -177,7 +215,7 @@ pub(crate) fn parse_arch(os_arch: &str) -> Option<Arch> {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use crate::testutil::write_fake_java;
+    use crate::testutil::{write_executable, write_fake_java};
 
     fn fixture(name: &str) -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -261,16 +299,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runaway_output_is_capped_but_still_drained() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let java = tmp.path().join("noisy");
         // Properties first, then ~8 MiB of noise that would block the child if nobody read it.
-        std::fs::write(
+        write_executable(
             &java,
             "#!/bin/sh\nprintf '    java.home = /x\\n    java.version = 21\\n    os.arch = amd64\\n' >&2\nhead -c 8388608 /dev/zero | tr '\\0' 'a' >&2\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&java, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let i = probe(&java).await.unwrap();
         assert_eq!(i.major, 21);
     }
@@ -278,35 +313,29 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_failures_are_errors() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         assert!(probe(&tmp.path().join("missing")).await.is_err());
         let bad = tmp.path().join("bad");
-        std::fs::write(&bad, "#!/bin/sh\nexit 3\n").unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&bad, "#!/bin/sh\nexit 3\n");
         assert!(matches!(probe(&bad).await, Err(Error::Process(_))));
         let junk = tmp.path().join("junk");
-        std::fs::write(&junk, "#!/bin/sh\necho hello >&2\n").unwrap();
-        std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&junk, "#!/bin/sh\necho hello >&2\n");
         assert!(matches!(probe(&junk).await, Err(Error::Parse { .. })));
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_times_out_and_kills_the_child() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("pid");
         let slow = tmp.path().join("slow");
-        std::fs::write(
+        write_executable(
             &slow,
-            format!(
+            &format!(
                 "#!/bin/sh\necho $$ > {}\nexec sleep 30\n",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let started = std::time::Instant::now();
         let err = probe_with_timeout(&slow, Duration::from_millis(500))
             .await
@@ -332,5 +361,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive, "probe left pid {pid} running");
+    }
+
+    /// A file held open for writing makes `exec` fail with ETXTBSY on Linux; once the writer
+    /// lets go the probe must succeed rather than surface the transient error.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn probe_waits_out_a_file_that_is_still_open_for_writing() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let java = tmp.path().join("java");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&java)
+            .unwrap();
+        f.write_all(
+            b"#!/bin/sh\nprintf '    java.home = /x\\n    java.version = 21\\n    os.arch = amd64\\n' >&2\n",
+        )
+        .unwrap();
+        // Still open: exec is refused right now. Some kernels (6.11+) no longer deny exec of a
+        // file open for writing; there is nothing to retry on those, so skip.
+        match std::process::Command::new(&java).output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {}
+            other => {
+                eprintln!(
+                    "skipping: this kernel allows exec of a file open for writing ({other:?})"
+                );
+                return;
+            }
+        }
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(f);
+        });
+        let i = probe(&java).await.unwrap();
+        assert_eq!(i.major, 21);
+        release.await.unwrap();
     }
 }

@@ -2,6 +2,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use futures::StreamExt;
 use lodestone_launch::{
     Hooks, LaunchPlan, Level, LogLine, REDACTED, Stream, is_render_ready, spawn,
@@ -14,10 +16,8 @@ use std::time::Duration;
 const TOKEN: &str = "very-secret-token-value";
 
 fn script(dir: &Path, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("fake-java");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&path, &format!("#!/bin/sh\n{body}"));
     path
 }
 
@@ -43,9 +43,7 @@ fn hooks(dir: &Path, pre: Option<&str>, post: Option<&str>) -> Hooks {
 }
 
 fn write_script(path: &Path, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(path, &format!("#!/bin/sh\n{body}"));
     path.to_path_buf()
 }
 

@@ -416,6 +416,34 @@ impl std::fmt::Debug for GameProcess {
     }
 }
 
+/// Spawn attempts when the kernel answers `ETXTBSY` ("Text file busy").
+const SPAWN_ATTEMPTS: u32 = 20;
+
+/// `cmd.spawn()`, retrying briefly on `ETXTBSY`.
+///
+/// Linux refuses to `exec` a file while any process still holds it open for writing, for
+/// example a runtime that was only just extracted or written, whose writer fd leaked into a
+/// concurrently forked child that has not `exec`ed yet. That clears within milliseconds. Bounded
+/// (20 attempts, ~1.5 s at most); other errors, and a file that stays busy, are returned as is.
+async fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut delay = Duration::from_millis(5);
+    let mut attempt = 1;
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_ATTEMPTS =>
+            {
+                tracing::debug!(attempt, "program is busy (ETXTBSY); retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(100));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Runs the pre-launch hook (a failing hook aborts the launch), then starts the game with
 /// stdout/stderr captured. Logs are read continuously from here on, whether or not anyone
 /// calls [`GameProcess::logs`]; the access token is redacted from them.
@@ -449,7 +477,7 @@ pub async fn spawn(plan: &LaunchPlan, hooks: &Hooks) -> Result<GameProcess> {
     cmd.process_group(0);
     let started = Instant::now();
     let started_at = SystemTime::now();
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = spawn_retrying_busy(&mut cmd).await.map_err(|e| {
         Error::Process(format!(
             "could not start {}: {e}",
             plan.wrapper
