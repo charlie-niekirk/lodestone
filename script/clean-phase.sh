@@ -24,6 +24,10 @@ git fetch --prune origin
 for b in $(git for-each-ref --format='%(refname:short)' 'refs/heads/pr/*'); do
   git branch -D "$b"
 done
+# Branches the desktop app creates for each worker worktree; delete only those already on main.
+for b in $(git branch --merged main --list 'claude/*' --format='%(refname:short)'); do
+  git branch -d "$b"
+done
 for b in $(git for-each-ref --format='%(refname:lstrip=3)' 'refs/remotes/origin/pr/*'); do
   # Only delete remote branches whose PR is merged or closed.
   state=$(gh pr view "$b" --json state --jq .state 2>/dev/null || echo NONE)
