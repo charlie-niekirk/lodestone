@@ -394,9 +394,8 @@ fn onboarding_signs_in_on_its_first_step(cx: &mut TestAppContext) {
 fn onboarding_lets_you_choose_the_data_folder_before_anything_downloads(cx: &mut TestAppContext) {
     let auth = FakeAuth::start();
     let tc = TestCore::with_auth(&auth, None, true);
-    // Pretend this core runs on the platform default location, with its pointer in a temp dir.
-    let pointer_root = tc.dir.path().join("pointer-root");
-    tc.core.onboarding().use_pointer_root(pointer_root.clone());
+    // `TestCore` pretends to run on the platform default location, its pointer in the temp dir.
+    let pointer_root = tc.dir.path().join("default-root");
     let h = open(cx, &tc);
     wait_for(cx, &h, "onboarding-next");
     h.click(cx, "onboarding-next");
@@ -416,9 +415,10 @@ fn onboarding_lets_you_choose_the_data_folder_before_anything_downloads(cx: &mut
 }
 
 #[gpui_kit::test]
-fn an_explicit_data_dir_cannot_be_changed_in_onboarding(cx: &mut TestAppContext) {
+fn a_fixed_data_dir_cannot_be_changed_in_onboarding(cx: &mut TestAppContext) {
     let auth = FakeAuth::start();
     let tc = TestCore::with_auth(&auth, None, true);
+    tc.core.onboarding().lock_location();
     let h = open(cx, &tc);
     wait_for(cx, &h, "onboarding-next");
     h.click(cx, "onboarding-next");

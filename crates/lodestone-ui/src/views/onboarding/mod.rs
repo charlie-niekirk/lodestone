@@ -62,6 +62,9 @@ pub struct OnboardingView {
     /// The folder the next start will use, once the user applied one.
     next_dir: Option<PathBuf>,
     location_error: Option<String>,
+    /// Skip or Finish was clicked and the core is recording it: further clicks do nothing, so
+    /// `Done` is sent once and can't close an unrelated dialog.
+    finishing: bool,
     _java: Task<()>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -112,6 +115,7 @@ impl OnboardingView {
             java: Java::Looking,
             folder,
             location_error: None,
+            finishing: false,
             _java: java,
             _tasks: Vec::new(),
             _subscriptions: subscriptions,
@@ -125,6 +129,10 @@ impl OnboardingView {
 
     /// Record that onboarding is over (finished or skipped) and close the dialog.
     fn finish(&mut self, cx: &mut Context<Self>) {
+        if self.finishing {
+            return;
+        }
+        self.finishing = true;
         let done = self.core.onboarding().complete();
         let app = self.app.clone();
         self._tasks.push(cx.spawn(async move |this, cx| {

@@ -29,11 +29,25 @@ impl DataDirs {
         if override_dir.is_some() {
             return Self::resolve_with(override_dir);
         }
-        let default = Self::resolve_with(None)?;
-        Ok(match Self::read_location_pointer(&default.root) {
-            Some(chosen) => Self::at(chosen),
+        Ok(Self::follow_pointer(Self::resolve_with(None)?))
+    }
+
+    /// `default`, or the folder its [`LOCATION_POINTER_FILE`] names. A pointer to a folder that
+    /// is gone (an unplugged drive, say) is ignored with a warning, so the launcher still starts
+    /// on the default location; the folder is never created here.
+    pub fn follow_pointer(default: Self) -> Self {
+        match Self::read_location_pointer(&default.root) {
+            Some(chosen) if chosen.is_dir() => Self::at(chosen),
+            Some(chosen) => {
+                tracing::warn!(
+                    chosen = %chosen.display(),
+                    default = %default.root.display(),
+                    "the chosen data folder is missing; using the default location"
+                );
+                default
+            }
             None => default,
-        })
+        }
     }
 
     /// The directory the pointer file in `default_root` names, if it holds an absolute path.
@@ -155,6 +169,25 @@ mod tests {
         std::fs::create_dir_all(&default).unwrap();
         std::fs::write(default.join(LOCATION_POINTER_FILE), "relative/dir\n").unwrap();
         assert_eq!(DataDirs::read_location_pointer(&default), None);
+    }
+
+    #[test]
+    fn a_missing_pointer_target_falls_back_to_the_default_without_creating_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let default = tmp.path().join("default");
+        let chosen = tmp.path().join("unplugged-drive");
+        DataDirs::write_location_pointer(&default, &chosen).unwrap();
+
+        let dirs = DataDirs::follow_pointer(DataDirs::at(&default));
+        assert_eq!(dirs.root, default);
+        assert!(!chosen.exists(), "the missing folder is not created");
+
+        // Once the folder exists again, the pointer applies.
+        std::fs::create_dir_all(&chosen).unwrap();
+        assert_eq!(
+            DataDirs::follow_pointer(DataDirs::at(&default)).root,
+            chosen
+        );
     }
 
     #[test]

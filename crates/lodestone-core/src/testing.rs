@@ -47,6 +47,7 @@ impl TestCore {
             .expect("onboarding marker");
         let core = Core::start(CoreConfig::at(dir.path()).offline(true).small_runtime())
             .expect("core starts");
+        isolate_location(&core, dir.path());
         Self { core, dir }
     }
 
@@ -74,6 +75,7 @@ impl TestCore {
             accounts,
         )
         .expect("core starts");
+        isolate_location(&core, dir.path());
         Self { core, dir }
     }
 
@@ -141,6 +143,12 @@ impl TestCore {
         .expect("spawn fake game");
         crate::launch::start_watching(&services, id, game);
     }
+}
+
+/// Keep the data-location pointer inside the temp dir, so no test reads or writes the real
+/// launcher folder. `Core::start` on an explicit folder otherwise looks at the platform default.
+fn isolate_location(core: &Core, dir: &Path) {
+    core.onboarding().use_pointer_root(dir.join("default-root"));
 }
 
 /// Write the manifest fixture where `VersionService::cached_manifest` reads it.

@@ -42,11 +42,25 @@ impl Core {
     }
 }
 
-/// Where the data-location pointer lives; tests point it into a temp dir so they never touch
-/// the real launcher data.
+/// Where the data-location pointer lives. Tests never use the real platform folder: they point
+/// it into a temp dir ([`OnboardingApi::use_pointer_root`]) or lock it.
+#[derive(Default)]
+enum Pointer {
+    /// The real platform default folder.
+    #[default]
+    Platform,
+    #[cfg(any(test, feature = "test-support"))]
+    Root(PathBuf),
+    #[cfg(any(test, feature = "test-support"))]
+    Locked,
+}
+
 #[derive(Default)]
 struct OnboardingState {
-    pointer_root: Mutex<Option<PathBuf>>,
+    pointer: Mutex<Pointer>,
+    /// Files this core copied into the chosen folder; later copies may replace those (and only
+    /// those), so a folder that already had accounts is never overwritten.
+    carried: Mutex<Vec<PathBuf>>,
 }
 
 impl OnboardingApi {
@@ -61,12 +75,18 @@ impl OnboardingApi {
     }
 
     /// Remember that onboarding was completed or skipped: it is never shown again.
+    ///
+    /// When a new data folder was chosen, the marker and the accounts added so far move along
+    /// with it (copied, not moved), so the next start there is not a first run and keeps them.
     pub fn complete(&self) -> CoreTask<()> {
-        let path = self.services.dirs.root.join(DONE_FILE);
+        let services = self.services.clone();
         self.services.mutation(async move {
-            tokio::task::spawn_blocking(move || atomic_write(&path, b"completed\n"))
-                .await
-                .map_err(|e| Error::other(format!("onboarding task failed: {e}")))?
+            tokio::task::spawn_blocking(move || {
+                atomic_write(&services.dirs.root.join(DONE_FILE), b"completed\n")?;
+                carry_over(&services)
+            })
+            .await
+            .map_err(|e| Error::other(format!("onboarding task failed: {e}")))?
         })
     }
 
@@ -84,15 +104,27 @@ impl OnboardingApi {
 
     /// Keep the data-location pointer under `root` instead of the platform default folder.
     /// Tests only.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn use_pointer_root(&self, root: PathBuf) {
         *self
             .services
             .state::<OnboardingState>()
-            .pointer_root
+            .pointer
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(root);
+            .unwrap_or_else(PoisonError::into_inner) = Pointer::Root(root);
+    }
+
+    /// Behave as if the data folder was fixed by the environment or command line. Tests only.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn lock_location(&self) {
+        *self
+            .services
+            .state::<OnboardingState>()
+            .pointer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Pointer::Locked;
     }
 }
 
@@ -100,13 +132,12 @@ impl OnboardingApi {
 /// be changed.
 fn pointer_root(services: &CoreServices) -> std::result::Result<PathBuf, String> {
     let state = services.state::<OnboardingState>();
-    if let Some(root) = state
-        .pointer_root
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    {
-        return Ok(root);
+    match &*state.pointer.lock().unwrap_or_else(PoisonError::into_inner) {
+        Pointer::Platform => {}
+        #[cfg(any(test, feature = "test-support"))]
+        Pointer::Root(root) => return Ok(root.clone()),
+        #[cfg(any(test, feature = "test-support"))]
+        Pointer::Locked => return Err("It was chosen when Lodestone was started.".to_owned()),
     }
     if std::env::var_os(DATA_DIR_ENV).is_some_and(|v| !v.is_empty()) {
         return Err(format!(
@@ -161,7 +192,57 @@ fn set_data_location(services: &CoreServices, dir: &Path) -> Result<PathBuf> {
     let dir = dir.canonicalize().map_err(|e| Error::io(dir, e))?;
     DataDirs::write_location_pointer(&pointer, &dir)?;
     tracing::info!(dir = %dir.display(), "data location chosen");
+    carry_over(services)?;
     Ok(dir)
+}
+
+/// Files that must follow the user to a newly chosen data folder: the onboarding marker and the
+/// accounts added so far (`accounts.toml`, and `secrets.toml` when the secret store is the 0600
+/// file fallback). Copies, never moves, and never replaces a file the folder already had.
+const CARRIED: [&str; 3] = [DONE_FILE, "accounts.toml", "secrets.toml"];
+
+fn carry_over(services: &CoreServices) -> Result<()> {
+    let Ok(pointer) = pointer_root(services) else {
+        return Ok(());
+    };
+    let root = &services.dirs.root;
+    let Some(dest) = DataDirs::read_location_pointer(&pointer).filter(|dest| dest != root) else {
+        return Ok(());
+    };
+    let state = services.state::<OnboardingState>();
+    for name in CARRIED {
+        let from = root.join(name);
+        let to = dest.join(name);
+        let bytes = match std::fs::read(&from) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(&from, e)),
+        };
+        let mut carried = state.carried.lock().unwrap_or_else(PoisonError::into_inner);
+        if to.exists() && !carried.contains(&to) {
+            continue;
+        }
+        write_private(&to, &bytes, name == "secrets.toml")?;
+        if !carried.contains(&to) {
+            carried.push(to);
+        }
+    }
+    Ok(())
+}
+
+/// Atomic write; `private` files are 0600 from the moment they exist (Unix).
+fn write_private(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
+    lodestone_store::atomic_write_with(path, |file| {
+        use std::io::Write as _;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        file.write_all(bytes)
+    })
 }
 
 #[cfg(test)]
@@ -177,6 +258,8 @@ mod tests {
                 .small_runtime(),
         )
         .unwrap();
+        core.onboarding()
+            .use_pointer_root(dir.path().join("default-root"));
         (dir, core)
     }
 
@@ -209,6 +292,7 @@ mod tests {
     #[test]
     fn an_explicit_data_dir_cannot_be_changed() {
         let (dir, core) = core();
+        core.onboarding().lock_location();
         let status = futures::executor::block_on(core.onboarding().status()).unwrap();
         assert!(status.location_locked.is_some(), "{status:?}");
         let err =
@@ -216,12 +300,10 @@ mod tests {
         assert!(err.is_err());
     }
 
-    #[cfg(feature = "test-support")]
     #[test]
     fn choosing_a_location_writes_a_pointer_and_reports_it() {
         let (dir, core) = core();
         let default_root = dir.path().join("default-root");
-        core.onboarding().use_pointer_root(default_root.clone());
         let chosen = dir.path().join("my games");
 
         let status = futures::executor::block_on(core.onboarding().status()).unwrap();
@@ -244,5 +326,86 @@ mod tests {
             futures::executor::block_on(core.onboarding().set_data_location("relative".into()))
                 .is_err()
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn the_new_folder_gets_the_marker_and_accounts_and_is_not_a_first_run() {
+        use crate::testing::{FAKE_CLIENT_ID, FAKE_PLAYER_NAME, FakeAuth, TestCore};
+        let auth = FakeAuth::start().with_file_secrets();
+        auth.mount_sign_in();
+        let tc = TestCore::with_auth(&auth, Some(FAKE_CLIENT_ID), true);
+        let accounts = tc.core.accounts();
+        let prompt = futures::executor::block_on(accounts.begin_device_code()).unwrap();
+        futures::executor::block_on(accounts.finish_device_code(prompt)).unwrap();
+
+        let chosen = tc.dir.path().join("new-home");
+        let chosen =
+            futures::executor::block_on(tc.core.onboarding().set_data_location(chosen)).unwrap();
+        futures::executor::block_on(tc.core.onboarding().complete()).unwrap();
+
+        // The next start resolves to the chosen folder: no onboarding, the account is there.
+        let second = Core::start(CoreConfig::at(&chosen).offline(true).small_runtime()).unwrap();
+        let status = futures::executor::block_on(second.onboarding().status()).unwrap();
+        assert!(!status.needed, "{status:?}");
+        let listed = futures::executor::block_on(second.accounts().list()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].profile.name, FAKE_PLAYER_NAME);
+        // The fallback secrets file came along, still private; the originals are kept.
+        let secrets = chosen.join("secrets.toml");
+        assert!(secrets.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&secrets).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(tc.dir.path().join("accounts.toml").is_file());
+        assert!(tc.dir.path().join("secrets.toml").is_file());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn an_account_added_after_choosing_the_folder_still_follows() {
+        use crate::testing::{FAKE_CLIENT_ID, FakeAuth, TestCore};
+        let auth = FakeAuth::start();
+        auth.mount_sign_in();
+        let tc = TestCore::with_auth(&auth, Some(FAKE_CLIENT_ID), true);
+        let chosen = futures::executor::block_on(
+            tc.core
+                .onboarding()
+                .set_data_location(tc.dir.path().join("new-home")),
+        )
+        .unwrap();
+        // Back in step 1 after step 3: sign in now, then finish.
+        let accounts = tc.core.accounts();
+        let prompt = futures::executor::block_on(accounts.begin_device_code()).unwrap();
+        futures::executor::block_on(accounts.finish_device_code(prompt)).unwrap();
+        futures::executor::block_on(tc.core.onboarding().complete()).unwrap();
+        assert!(chosen.join("accounts.toml").is_file());
+        assert!(chosen.join("onboarding").is_file());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_folder_that_already_has_accounts_keeps_them() {
+        use crate::testing::{FAKE_CLIENT_ID, FakeAuth, TestCore};
+        let auth = FakeAuth::start();
+        auth.mount_sign_in();
+        let tc = TestCore::with_auth(&auth, Some(FAKE_CLIENT_ID), true);
+        let existing = tc.dir.path().join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("accounts.toml"), "# theirs\n").unwrap();
+        let accounts = tc.core.accounts();
+        let prompt = futures::executor::block_on(accounts.begin_device_code()).unwrap();
+        futures::executor::block_on(accounts.finish_device_code(prompt)).unwrap();
+        futures::executor::block_on(tc.core.onboarding().set_data_location(existing.clone()))
+            .unwrap();
+        futures::executor::block_on(tc.core.onboarding().complete()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(existing.join("accounts.toml")).unwrap(),
+            "# theirs\n"
+        );
+        assert!(existing.join("onboarding").is_file());
     }
 }

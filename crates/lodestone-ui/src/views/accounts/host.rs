@@ -35,7 +35,11 @@ impl AccountsHost {
                     else {
                         return;
                     };
-                    if accounts.read(cx).active().is_none() && !window.has_active_dialog(cx) {
+                    let known_none = {
+                        let m = accounts.read(cx);
+                        m.is_loaded() && m.active().is_none()
+                    };
+                    if known_none && !window.has_active_dialog(cx) {
                         sign_in::open(&app, window, cx);
                     }
                 }
